@@ -23,3 +23,20 @@ Scope gate: public-surface study only. Every technique below carries a source an
 - AIR/COSE profile mapping table for the existing receipt envelope (spec text).
 - Negative conformance vector list per defect class: mutated signature, replayed nonce, orphaned fleet id, clock-skew abuse, unknown-field injection. All must fail closed in the deny-first verifier.
 - Implementation PR via the device lane under a fresh Kimi GO after this study is absorbed.
+
+---
+
+## Implementation status (2026-11-29, round-3 lap)
+
+The unknown-field-injection negative vector from this tranche is now
+IMPLEMENTED in `src/szl_evidence_core/air_receipt.py`: the verifier enforces
+`ALLOWED_CLAIMS` (required claims plus `air_profile`, `exp`, `nbf`) and fails
+closed with `HOLD_UNKNOWN_CLAIM` before digest checks, so an injected claim is
+held even when the attacker correctly recomputes `evidence_sha256`. Negative
+tests live in `tests/test_air_receipt_admission.py`, including the
+builder-to-verifier round-trip regression so any future builder claim without
+an allowlist update fails loudly. Round-3 leader intel (RFC 9942, SCITT
+AI-agent receipts -01, Enforcement Attestation Receipts -05) is recorded in
+`docs/leaders-study-c5-round3.md`. The remaining c2t4 vectors
+(mutated signature, replayed nonce, orphaned fleet id, clock-skew abuse) were
+already covered by the existing admission tests.
