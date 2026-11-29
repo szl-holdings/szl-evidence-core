@@ -76,6 +76,7 @@ HOLD_PIN_MISMATCH: Final[str] = "HOLD_PIN_MISMATCH"
 HOLD_SIGNATURE_REQUIRED: Final[str] = "HOLD_SIGNATURE_REQUIRED"
 HOLD_SIGNATURE_VERIFIER_ABSENT: Final[str] = "HOLD_SIGNATURE_VERIFIER_ABSENT"
 HOLD_SIGNATURE_INVALID: Final[str] = "HOLD_SIGNATURE_INVALID"
+HOLD_UNKNOWN_CLAIM: Final[str] = "HOLD_UNKNOWN_CLAIM"
 
 REQUIRED_CLAIMS: Final[tuple[str, ...]] = (
     "model_id",
@@ -88,6 +89,15 @@ REQUIRED_CLAIMS: Final[tuple[str, ...]] = (
     "cti",
     "eat_nonce",
     "iat",
+)
+# c2t4 unknown-field-injection vector: every claim the verifier accepts must
+# be listed here. A new builder claim MUST be added to ALLOWED_CLAIMS together
+# with the builder-to-verifier round-trip regression test, or verification
+# fails closed with HOLD_UNKNOWN_CLAIM.
+ALLOWED_CLAIMS: Final[tuple[str, ...]] = REQUIRED_CLAIMS + (
+    "air_profile",
+    "exp",
+    "nbf",
 )
 
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -249,6 +259,8 @@ def verify_air_receipt(
             name not in claims for name in REQUIRED_CLAIMS
         ) or "exp" not in claims:
             return _hold(HOLD_REQUIRED_FIELD_MISSING, safe_envelope)
+        if any(name not in ALLOWED_CLAIMS for name in claims):
+            return _hold(HOLD_UNKNOWN_CLAIM, safe_envelope)
 
         try:
             assert_json_safe(envelope)
@@ -343,6 +355,7 @@ def verify_air_receipt(
 __all__ = [
     "AIR_PROFILE",
     "AIRVerifyResult",
+    "ALLOWED_CLAIMS",
     "HOLD_CANON_MISMATCH",
     "HOLD_CHAIN_BREAK",
     "HOLD_CLOCK_UNSET",
@@ -358,6 +371,7 @@ __all__ = [
     "HOLD_SIGNATURE_INVALID",
     "HOLD_SIGNATURE_REQUIRED",
     "HOLD_SIGNATURE_VERIFIER_ABSENT",
+    "HOLD_UNKNOWN_CLAIM",
     "HOLD_UNSUPPORTED_PROFILE",
     "REQUIRED_CLAIMS",
     "SCHEMA",
