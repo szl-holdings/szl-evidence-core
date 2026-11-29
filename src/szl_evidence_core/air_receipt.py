@@ -77,6 +77,7 @@ HOLD_SIGNATURE_REQUIRED: Final[str] = "HOLD_SIGNATURE_REQUIRED"
 HOLD_SIGNATURE_VERIFIER_ABSENT: Final[str] = "HOLD_SIGNATURE_VERIFIER_ABSENT"
 HOLD_SIGNATURE_INVALID: Final[str] = "HOLD_SIGNATURE_INVALID"
 HOLD_UNKNOWN_CLAIM: Final[str] = "HOLD_UNKNOWN_CLAIM"
+HOLD_UNKNOWN_ENVELOPE_KEY: Final[str] = "HOLD_UNKNOWN_ENVELOPE_KEY"
 
 REQUIRED_CLAIMS: Final[tuple[str, ...]] = (
     "model_id",
@@ -98,6 +99,21 @@ ALLOWED_CLAIMS: Final[tuple[str, ...]] = REQUIRED_CLAIMS + (
     "air_profile",
     "exp",
     "nbf",
+)
+# Envelope allowlist: exactly the keys build_air_receipt emits. Downstream
+# estate consumers may decorate AIR envelopes, so the default verifier stays
+# permissive (disclosed since the claim allowlist PR); strict_envelope=True
+# fails closed on any key outside this tuple with HOLD_UNKNOWN_ENVELOPE_KEY.
+ENVELOPE_KEYS: Final[tuple[str, ...]] = (
+    "schema",
+    "air_profile",
+    "canonicalization",
+    "algorithm",
+    "claims",
+    "evidence_sha256",
+    "chain_prev_sha256",
+    "tier",
+    "signature",
 )
 
 _HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -242,6 +258,7 @@ def verify_air_receipt(
     signature_verifier: Callable[[bytes, dict], bool] | None = None,
     expected_pins: dict | None = None,
     chain_head_sha256: str | None = None,
+    strict_envelope: bool = False,
 ) -> AIRVerifyResult:
     """Fail closed on AIR-local checks; never appraise trust or return GO."""
 
@@ -253,6 +270,10 @@ def verify_air_receipt(
             return _hold(HOLD_SCHEMA_UNKNOWN, safe_envelope)
         if envelope.get("air_profile") not in (AIR_PROFILE,):
             return _hold(HOLD_UNSUPPORTED_PROFILE, safe_envelope)
+        if strict_envelope and any(
+            key not in ENVELOPE_KEYS for key in envelope
+        ):
+            return _hold(HOLD_UNKNOWN_ENVELOPE_KEY, safe_envelope)
 
         claims = envelope.get("claims")
         if not isinstance(claims, dict) or any(
@@ -372,6 +393,8 @@ __all__ = [
     "HOLD_SIGNATURE_REQUIRED",
     "HOLD_SIGNATURE_VERIFIER_ABSENT",
     "HOLD_UNKNOWN_CLAIM",
+    "HOLD_UNKNOWN_ENVELOPE_KEY",
+    "ENVELOPE_KEYS",
     "HOLD_UNSUPPORTED_PROFILE",
     "REQUIRED_CLAIMS",
     "SCHEMA",

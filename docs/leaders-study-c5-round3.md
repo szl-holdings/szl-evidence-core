@@ -59,8 +59,11 @@ one valid core adopted: the builder-to-verifier round-trip regression test).
      claim is adopted by extending `ALLOWED_CLAIMS` and the round-trip test
      together, never by silent acceptance.
 
-## Follow-ups flagged (not executed here)
+## Follow-ups flagged
 
-- Envelope-level unknown keys (outside `claims`) remain allowed: chain.py and
-  downstream consumers decorate envelopes. A future tranche may add an
-  envelope allowlist with the same fail-closed shape.
+- Landed in the follow-up PR: `verify_air_receipt` now accepts
+  `strict_envelope` (default `False`). When set, any envelope key outside the
+  `ENVELOPE_KEYS` allowlist (exactly the keys `build_air_receipt` emits) is
+  held with `HOLD_UNKNOWN_ENVELOPE_KEY` before digest checks. The default
+  stays permissive and disclosed: chain.py and downstream consumers decorate
+  envelopes, so consumers opt in where decoration is not expected.
