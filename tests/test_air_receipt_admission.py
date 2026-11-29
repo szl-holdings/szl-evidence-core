@@ -471,3 +471,92 @@ def test_builder_output_round_trip_is_accepted():
 
         assert result.verdict == M.VER_ACCEPT
         assert result.reason == "OK_DETAILS_ONLY"
+
+
+def test_builder_round_trip_is_accepted_under_strict_envelope():
+    envelopes = [
+        FACTORY(),
+        M.build_air_receipt(
+            model_id="model-alpha",
+            model_version="v1.2.3",
+            model_hash="sha256:" + "aa" * 32,
+            request_hash="sha256:" + "aa" * 32,
+            response_hash="sha256:" + "aa" * 32,
+            attestation_doc_hash="sha256:" + "aa" * 32,
+            attester_key_id="attester-key-1",
+            eat_nonce="0123456789abcdefghijklmn",
+            iat=1700000000,
+            exp=1700003600,
+            nbf=1700000000,
+            cti="cti-explicit-1",
+        ),
+    ]
+
+    for envelope in envelopes:
+        result = M.verify_air_receipt(
+            envelope, now=1700000100, strict_envelope=True
+        )
+
+        assert result.verdict == M.VER_ACCEPT
+        assert result.reason == "OK_DETAILS_ONLY"
+
+
+def test_signed_builder_round_trip_is_accepted_under_strict_envelope():
+    signed = M.sign_air_receipt(
+        copy.deepcopy(FACTORY()),
+        signer=lambda signing_bytes: "deadbeef",
+        key_id="ak1",
+    )
+
+    result = M.verify_air_receipt(
+        signed,
+        now=1700000100,
+        require_signature=True,
+        signature_verifier=lambda signing_bytes, signature: True,
+        strict_envelope=True,
+    )
+
+    assert result.verdict == M.VER_ACCEPT
+    assert result.reason == "OK_DETAILS_ONLY"
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["verdict", "trust", "attestation", "policy", "approver", "authorization"],
+)
+def test_unknown_envelope_key_is_held_under_strict_mode(key):
+    envelope = copy.deepcopy(FACTORY())
+    # The evidence digest covers only the claims, so it still matches: only
+    # the strict envelope allowlist holds the injected envelope key.
+    envelope[key] = "GO"
+
+    result = M.verify_air_receipt(
+        envelope, now=1700000100, strict_envelope=True
+    )
+
+    assert result.verdict == M.VER_HOLD
+    assert result.reason == M.HOLD_UNKNOWN_ENVELOPE_KEY
+
+
+def test_unknown_envelope_key_still_accepted_without_strict_mode():
+    # Default behavior unchanged and disclosed: downstream consumers decorate
+    # envelopes, so the default verifier stays permissive at the envelope level.
+    envelope = copy.deepcopy(FACTORY())
+    envelope["verdict"] = "GO"
+
+    result = M.verify_air_receipt(envelope, now=1700000100)
+
+    assert result.verdict == M.VER_ACCEPT
+    assert result.reason == "OK_DETAILS_ONLY"
+
+
+def test_missing_claims_still_held_under_strict_mode():
+    envelope = copy.deepcopy(FACTORY())
+    del envelope["claims"]
+
+    result = M.verify_air_receipt(
+        envelope, now=1700000100, strict_envelope=True
+    )
+
+    assert result.verdict == M.VER_HOLD
+    assert result.reason == M.HOLD_REQUIRED_FIELD_MISSING
