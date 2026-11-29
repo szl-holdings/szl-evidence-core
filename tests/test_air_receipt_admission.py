@@ -426,3 +426,48 @@ def test_build_air_receipt_input_validation(overrides):
 
     with pytest.raises(ValueError):
         M.build_air_receipt(**arguments)
+
+
+@pytest.mark.parametrize(
+    "injected_name",
+    ["verdict", "trust", "go", "policy_identity", "approver", "authorization"],
+)
+def test_unknown_claim_injection_is_held_even_with_correct_digest(injected_name):
+    envelope = copy.deepcopy(FACTORY())
+    claims = envelope["claims"]
+    claims[injected_name] = "GO"
+    # The attacker recomputes the evidence digest over the tampered claims, so
+    # the digest check alone would accept this envelope; only the claim
+    # allowlist holds it.
+    envelope["evidence_sha256"] = recompute(claims)
+
+    result = M.verify_air_receipt(envelope, now=1700000100)
+
+    assert result.verdict == M.VER_HOLD
+    assert result.reason == M.HOLD_UNKNOWN_CLAIM
+
+
+def test_builder_output_round_trip_is_accepted():
+    envelopes = [
+        FACTORY(),
+        M.build_air_receipt(
+            model_id="model-alpha",
+            model_version="v1.2.3",
+            model_hash="sha256:" + "aa" * 32,
+            request_hash="sha256:" + "aa" * 32,
+            response_hash="sha256:" + "aa" * 32,
+            attestation_doc_hash="sha256:" + "aa" * 32,
+            attester_key_id="attester-key-1",
+            eat_nonce="0123456789abcdefghijklmn",
+            iat=1700000000,
+            exp=1700003600,
+            nbf=1700000000,
+            cti="cti-explicit-1",
+        ),
+    ]
+
+    for envelope in envelopes:
+        result = M.verify_air_receipt(envelope, now=1700000100)
+
+        assert result.verdict == M.VER_ACCEPT
+        assert result.reason == "OK_DETAILS_ONLY"
