@@ -99,6 +99,48 @@ class RedactTests(unittest.TestCase):
         rc = redact.main(["--text", "mail me at ada@example.com"])
         self.assertEqual(rc, 0)
 
+    def test_quoted_assignment_redacted(self):
+        """H4: quoted assignments must be redacted (not only unquoted values)."""
+        cases = [
+            'config api_key = "abcd1234efgh5678"',
+            'token: "abcd1234efgh5678"',
+            "password=\"hunter2hunter2\"",
+        ]
+        for src in cases:
+            with self.subTest(src=src):
+                r = redact.redact_text(src)
+                self.assertFalse(r.dropped, r.reason)
+                self.assertIn("ASSIGNED_SECRET", r.kinds)
+                self.assertNotIn("abcd1234efgh5678", r.text)
+                self.assertNotIn("hunter2hunter2", r.text)
+                self.assertIn("[REDACTED_ASSIGNED_SECRET]", r.text)
+
+    def test_sk_proj_key_redacted(self):
+        """H4: sk-proj- style keys (hyphen/underscore after sk-) must be redacted."""
+        fake = "sk-proj-AAAABBBBCCCCDDDDEEEE"
+        r = redact.redact_text("provider key " + fake + " used here")
+        self.assertFalse(r.dropped, r.reason)
+        self.assertIn("OPENAI_KEY", r.kinds)
+        self.assertNotIn(fake, r.text)
+        self.assertIn("[REDACTED_OPENAI_KEY]", r.text)
+        # unhyphenated sk- keys must still match
+        fake2 = "sk-AAAABBBBCCCCDDDDEEEEFFFF"
+        r2 = redact.redact_text("legacy " + fake2)
+        self.assertIn("OPENAI_KEY", r2.kinds)
+        self.assertNotIn(fake2, r2.text)
+
+    def test_high_risk_residual_drops(self):
+        """H4: HIGH_RISK is used; a leftover high-risk span fails closed."""
+        self.assertIn("ASSIGNED_SECRET", redact.HIGH_RISK)
+        self.assertIn("OPENAI_KEY", redact.HIGH_RISK)
+        leftover = "still has sk-proj-AAAABBBBCCCCDDDDEEEEFFFF in it"
+        kinds = redact.residual_high_risk(leftover)
+        self.assertIn("OPENAI_KEY", kinds)
+        # Successfully redacted text must not be treated as residual.
+        r = redact.redact_text('config api_key="abcd1234efgh5678"')
+        self.assertFalse(r.dropped, r.reason)
+        self.assertEqual(redact.residual_high_risk(r.text), [])
+
 
 if __name__ == "__main__":
     unittest.main()
