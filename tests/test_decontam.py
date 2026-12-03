@@ -243,5 +243,133 @@ class DecontamTests(unittest.TestCase):
         self.assertTrue(getattr(emb, "reason"))
 
 
+# ---- Kimi review of draft PR #40 -------------------------------------------------------------
+
+def _ds(i, role, rows):
+    return decontam.DataSet(id=i, role=role, path=None, rows=rows)
+
+
+def _words(prefix, n=30):
+    return " ".join(f"{prefix}{i}" for i in range(n))
+
+
+def _filler(n):
+    return [{"id": f"f{k}", "text": _words(f"u{k}x")} for k in range(n)]
+
+
+class KimiReviewFixesTests(unittest.TestCase):
+    emb = staticmethod(lambda: decontam.discover_embedder(mode="off"))
+
+    def test_heldout_copied_many_times_into_train_fails(self):
+        held = _words("w")
+        train = [{"id": f"dup{i}", "text": held} for i in range(6)] + _filler(30)
+        v = decontam.run_decontam([_ds("t", "train", train)], [_ds("h", "heldout", [{"id": "h0", "text": held}])],
+                                  embedder=self.emb())
+        self.assertEqual(v["verdict"], "FAIL")
+        self.assertEqual(v["rotation_verdict"], "CONTAMINATED")
+        self.assertEqual(v["totals"]["hits_heldout_duplicate"], 6)
+        self.assertTrue(any("duplicate" in r for r in v["fail_reasons"]))
+
+    def test_single_copy_still_fails_as_before(self):
+        held = _words("w")
+        v = decontam.run_decontam([_ds("t", "train", [{"id": "t0", "text": held}] + _filler(30))],
+                                  [_ds("h", "heldout", [{"id": "h0", "text": held}])], embedder=self.emb())
+        self.assertEqual(v["verdict"], "FAIL")
+        self.assertGreaterEqual(v["totals"]["hits_13gram_content"], 1)
+
+    def test_shared_template_with_unique_content_does_not_trip_duplicate_rule(self):
+        template = _words("tpl", 25)
+        train = [{"id": f"t{k}", "text": template + " " + _words(f"tr{k}x", 10)} for k in range(40)]
+        held = [{"id": f"h{k}", "text": template + " " + _words(f"ho{k}x", 10)} for k in range(10)]
+        v = decontam.run_decontam([_ds("t", "train", train)], [_ds("h", "heldout", held)], embedder=self.emb())
+        self.assertEqual(v["totals"]["hits_heldout_duplicate"], 0)
+        self.assertEqual(v["verdict"], "PASS", v["fail_reasons"])
+
+    def test_short_rows_exact_match_fails_and_is_reported(self):
+        text = "What is the capital of France exactly today"  # 8 tokens, no 13-gram can exist
+        v = decontam.run_decontam([_ds("t", "train", [{"id": "t", "text": text}])],
+                                  [_ds("h", "heldout", [{"id": "h", "text": text}])], embedder=self.emb())
+        self.assertEqual(v["verdict"], "FAIL")
+        self.assertEqual(v["totals"]["hits_short_exact"], 1)
+        self.assertEqual(v["totals"]["n_short_train_rows"], 1)
+        self.assertEqual(v["totals"]["n_short_heldout_rows"], 1)
+        # case and whitespace differences are normalised away
+        v2 = decontam.run_decontam([_ds("t", "train", [{"id": "t", "text": text.upper() + "  "}])],
+                                   [_ds("h", "heldout", [{"id": "h", "text": text}])], embedder=self.emb())
+        self.assertEqual(v2["totals"]["hits_short_exact"], 1)
+
+    def test_short_rows_are_counted_even_without_a_match(self):
+        v = _run("short_train.jsonl", "short_heldout.jsonl")
+        self.assertEqual(v["totals"]["hits_short_exact"], 0)
+        self.assertGreaterEqual(v["totals"]["n_short_heldout_rows"], 1)
+        self.assertIn("UNKNOWN", v["methods"]["ngram"]["short_row_policy"])
+
+    def test_manifest_sha256_mismatch_refuses_the_run(self):
+        train, held = FX / "clean_train.jsonl", FX / "clean_heldout.jsonl"
+        with self.assertRaises(ValueError) as cm:
+            decontam.DataSet(id="t", role="train", path=train, sha256="0" * 64)
+        self.assertIn("sha256 mismatch", str(cm.exception))
+        man = Path("/tmp/szl-decontam-badpin.json")
+        man.write_text(json.dumps({"sets": [
+            {"id": "t", "role": "train", "path": str(train), "sha256": "f" * 64},
+            {"id": "h", "role": "heldout", "path": str(held), "sha256": decontam.sha256_file(held)},
+        ]}), encoding="utf-8")
+        out = Path("/tmp/szl-decontam-badpin-verdict.json")
+        if out.exists():
+            out.unlink()
+        rc = decontam.main(["--manifest", str(man), "--out", str(out), "--embedder", "off"])
+        self.assertEqual(rc, 2)
+        self.assertFalse(out.exists(), "no verdict may be written for unverified input")
+
+    def test_verified_sha256_is_recorded_and_prefix_form_accepted(self):
+        train = FX / "clean_train.jsonl"
+        digest = decontam.sha256_file(train)
+        ds = decontam.DataSet(id="t", role="train", path=train, sha256="sha256:" + digest.upper())
+        self.assertEqual(ds.sha256, digest)
+        self.assertTrue(ds.to_ref()["sha256_verified"])
+        self.assertFalse(_ds("t", "train", [{"text": "x"}]).to_ref()["sha256_verified"])
+
+    def test_ollama_host_guard_uses_exact_hostname(self):
+        for ok in ("http://127.0.0.1:11434", "http://localhost:11434", "http://localhost", "http://[::1]:11434"):
+            decontam._require_local_host(ok)
+        for bad in ("http://localhost.evil.example", "http://127.0.0.1.evil.example:11434",
+                    "http://127.0.0.1@evil.example", "https://127.0.0.1:11434", "http://evil.example/127.0.0.1",
+                    "http://127.0.0.1:notaport", "ftp://localhost", ""):
+            with self.assertRaises(ValueError, msg=bad):
+                decontam._require_local_host(bad)
+            with self.assertRaises(ValueError, msg=bad):
+                decontam.OllamaEmbedder("nomic-embed-text", host=bad)
+
+    def test_canary_status_is_skipped_when_nothing_was_checked(self):
+        v = _run("clean_train.jsonl", "clean_heldout.jsonl")
+        self.assertEqual(v["methods"]["canary"]["status"], "SKIPPED")
+        self.assertEqual(v["methods"]["canary"]["n_canaries_checked"], 0)
+        v2 = _run("canary_train.jsonl", "canary_heldout.jsonl")
+        self.assertEqual(v2["methods"]["canary"]["status"], "RUN")
+        self.assertGreaterEqual(v2["methods"]["canary"]["n_canaries_checked"], 1)
+
+    def test_rotation_revision_is_unknown_unless_supplied(self):
+        v = _run("clean_train.jsonl", "clean_heldout.jsonl")
+        self.assertEqual(decontam.build_rotation_summary(v, "0" * 64, None)["rotation_revision_inspected"], "UNKNOWN")
+        self.assertEqual(
+            decontam.build_rotation_summary(v, "0" * 64, None, "abc123")["rotation_revision_inspected"], "abc123")
+
+    def test_rotation_summary_marks_duplicate_and_short_hits_contaminated(self):
+        text = "What is the capital of France exactly today"
+        v = decontam.run_decontam([_ds("t", "train", [{"id": "t", "text": text}])],
+                                  [_ds("h", "heldout", [{"id": "h", "text": text}])], embedder=self.emb())
+        self.assertEqual(decontam.build_rotation_summary(v, "0" * 64, None)["sets"][0]["decontam_verdict"],
+                         "CONTAMINATED")
+
+    def test_new_verdict_fields_satisfy_the_schema(self):
+        schema = json.loads(SCHEMA.read_text())
+        v = _run("clean_train.jsonl", "clean_heldout.jsonl", status="EXAMPLE")
+        self.assertEqual(_required_ok(v, schema), [])
+        self.assertEqual(v["status"], "EXAMPLE")
+        for k in ("n_short_train_rows", "n_short_heldout_rows", "hits_heldout_duplicate", "hits_short_exact"):
+            self.assertIn(k, v["totals"])
+            self.assertIn(k, v["per_heldout"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

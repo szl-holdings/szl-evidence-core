@@ -29,14 +29,16 @@ Do not merge, publish, or sign from this handoff.
 ```bash
 python tools/decontam.py \
   --manifest pins.json \
-  --heldout-batch new_cycle_probes.jsonl \
+  --heldout new_cycle_probes.jsonl \
   --out contamination_verdict.json \
   --rotation-summary rotation_decontam.json \
+  --rotation-revision-inspected <rotation repo revision you actually read> \
   --embedder auto
 ```
 
-- `pins.json` may use a top-level `sets` array (id, role, repo, revision,
-  sha256, path, optional canary_guid) or `train_sets` / `heldouts`.
+- `pins.json` is a top-level `sets` array (or a bare array) of objects with id, role, repo, revision,
+  sha256, path, optional canary_guid. A `sha256` that does not match the file refuses the run (exit 2).
+  Without `--rotation-revision-inspected` the summary records `UNKNOWN` for the inspected revision.
 - `rotation_verdict` is `CLEAN` (PASS) or `CONTAMINATED` (FAIL). n stays 13.
 - Canary GUIDs on held-out rows fail the gate if they appear in train text.
 - Still open: a read of `SZLHOLDINGS/szl-heldout-rotation-private@a394e925`
@@ -52,9 +54,9 @@ python tools/decontam.py \
 
 ```bash
 python tools/redact.py --text "<sample>"
-python tools/redact.py --in sample.json --json --out sample.redacted.json
-python tools/redact.py --deletion-receipt --data-class redacted_live_sample \
-  --digest sha256:... --out deletion_receipt.json
+python tools/redact.py --jsonl samples.jsonl --out samples.redacted.jsonl
+python tools/redact.py --deletion-receipt --class redacted_live_sample \
+  --count 12 --out deletion_receipt.json
 ```
 
 - Redact before storage. If redaction cannot run, drop the sample.
@@ -64,9 +66,7 @@ python tools/redact.py --deletion-receipt --data-class redacted_live_sample \
 
 ## YUH 2 — ledger
 
-- Draft rows: `ledger/yuh2_ledger_rows_draft.csv`
-- These are proposals only. They were not written to
-  `/workspace/shared/mandate/ledger.csv`.
+- No ledger rows are included in this PR. Rows are proposals made outside the repo; YUH 2 writes the ledger.
 
 ## Ayni
 

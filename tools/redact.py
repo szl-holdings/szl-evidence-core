@@ -53,6 +53,11 @@ SENSITIVE_KEYS = {
     "ip_address",
     "client_ip",
     "user_email",
+    "token",
+    "pwd",
+    "passphrase",
+    "client_secret",
+    "secret_key",
     "user_name",
     "username",
     "full_name",
@@ -69,11 +74,25 @@ GITHUB_PAT_RE = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")
 HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")
 SLACK_TOKEN_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
 ANTHROPIC_KEY_RE = re.compile(r"\bsk-ant-[A-Za-z0-9\-_]{20,}\b")
-OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")
+# sk-..., sk-proj-..., sk-svcacct-...: the body may contain '-' and '_'.
+OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9][A-Za-z0-9_\-]{19,}")
+STRIPE_KEY_RE = re.compile(r"\b[spr]k_(?:live|test)_[A-Za-z0-9]{16,}\b")
 BEARER_RE = re.compile(r"(?i)\b(?:bearer)\s+[A-Za-z0-9\-._~+/]+=*")
-# Generic assigned-token shapes: api_key=..., token=...
+# Generic assigned-secret shapes: api_key=..., token: ..., "password": "...", password='...'.
+# Quoted values are redacted too (the quote characters are kept). Password-like keys redact
+# any value of 4+ characters; the other key names need 8+ so prose like "token: the" survives.
+_SECRET_KEYS = (r"api[_-]?key|apikey|auth(?:orization)?|access[_-]?token|refresh[_-]?token|"
+                r"client[_-]?secret|secret[_-]?key|secret|token")
+_PASSWORD_KEYS = r"passwd|password|pwd|passphrase"
 ASSIGNED_SECRET_RE = re.compile(
-    r"(?i)\b(?:api[_-]?key|auth(?:orization)?|access[_-]?token|secret|token)\s*[:=]\s*([^\s'\"\\]{8,})"
+    r"""(?ix)
+    (?P<pre>["']?\b(?:(?P<pw>""" + _PASSWORD_KEYS + r""")|(?:""" + _SECRET_KEYS + r"""))\b["']?\s*[:=]\s*)
+    (?:
+        (?P<dq>")(?!\[REDACTED_)(?P<dv>(?(pw)[^"\\\n]{4,}|[^"\\\n]{8,}))"
+      | (?P<sq>')(?!\[REDACTED_)(?P<sv>(?(pw)[^'\\\n]{4,}|[^'\\\n]{8,}))'
+      | (?!["']|\[REDACTED_)(?P<uv>(?(pw)[^\s'"\\]{4,}|[^\s'"\\]{8,}))
+    )
+    """
 )
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 # US and simple international. Requires a separator so Lean identifiers are not eaten.
@@ -104,6 +123,7 @@ RULES: list[tuple[str, re.Pattern[str]]] = [
     ("SLACK_TOKEN", SLACK_TOKEN_RE),
     ("ANTHROPIC_KEY", ANTHROPIC_KEY_RE),
     ("OPENAI_KEY", OPENAI_KEY_RE),
+    ("STRIPE_KEY", STRIPE_KEY_RE),
     ("BEARER", BEARER_RE),
     ("ASSIGNED_SECRET", ASSIGNED_SECRET_RE),
     ("EMAIL", EMAIL_RE),
@@ -122,9 +142,11 @@ HIGH_RISK = {
     "SLACK_TOKEN",
     "ANTHROPIC_KEY",
     "OPENAI_KEY",
+    "STRIPE_KEY",
     "BEARER",
     "ASSIGNED_SECRET",
 }
+_HIGH_RISK_PATTERNS = [(k, p) for k, p in RULES if k in HIGH_RISK]
 
 
 @dataclass
@@ -145,9 +167,16 @@ class RedactionResult:
 
 def _replace(match: re.Match[str], kind: str) -> str:
     if kind == "ASSIGNED_SECRET":
-        raw = match.group(0)
-        # Keep the key name, wipe the value.
-        return re.sub(r"(?<=[:=\s])[^\s'\"\\]{8,}$", f"[REDACTED_{kind}]", raw)
+        gd = match.groupdict()
+        placeholder = f"[REDACTED_{kind}]"
+        if gd.get("dq"):
+            value = '"' + placeholder + '"'
+        elif gd.get("sq"):
+            value = "'" + placeholder + "'"
+        else:
+            value = placeholder
+        # Keep the key name (and its quote/separator), wipe the value.
+        return gd["pre"] + value
     if kind == "NAME":
         return match.group(0).replace(match.group(1), f"[REDACTED_{kind}]")
     return f"[REDACTED_{kind}]"
@@ -169,15 +198,13 @@ def redact_text(text: str, *, fail_closed: bool = True) -> RedactionResult:
             out, n = pat.subn(_sub, out)
             # subn already applied; kinds appended per match
             _ = n
-        # Fail-closed leftover: PEM begin marker still present, or raw AKIA/ghp_/hf_.
+        # Fail-closed residual check: every HIGH_RISK pattern is re-run over the output. A
+        # match that survived redaction (a rule bug, or a replacement that re-formed a
+        # secret) drops the whole sample instead of storing it.
         if fail_closed:
-            leftover = []
-            if "-----BEGIN" in out and "PRIVATE KEY" in out:
+            leftover = [k for k, pat in _HIGH_RISK_PATTERNS if pat.search(out)]
+            if "-----BEGIN" in out and "PRIVATE KEY" in out and "PEM_KEY" not in leftover:
                 leftover.append("PEM_KEY")
-            if AWS_KEY_RE.search(out) or GITHUB_TOKEN_RE.search(out) or GITHUB_PAT_RE.search(out):
-                leftover.append("TOKEN")
-            if HF_TOKEN_RE.search(out) or ANTHROPIC_KEY_RE.search(out):
-                leftover.append("TOKEN")
             if leftover:
                 return RedactionResult(
                     text="",

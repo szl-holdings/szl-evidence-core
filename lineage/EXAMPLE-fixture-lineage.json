@@ -35,7 +35,7 @@
   ],
   "contamination_verdict": {
     "path": "tests/fixtures produced contamination_verdict EXAMPLE; see digest",
-    "digest": "sha256:15ee8ec0a5150fbcdd6fbf99bfa8231997309bd7997b186b4d1e9960c5d554c1",
+    "digest": "sha256:18ed66c4e1682056112c18fb60fb30b41a57d9deebb74ef117a61e4e5551d370",
     "verdict": "EXAMPLE",
     "n": 13,
     "embedding_status": "UNAVAILABLE"

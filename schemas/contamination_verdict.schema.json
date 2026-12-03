@@ -17,7 +17,8 @@
     "heldout_sets",
     "per_heldout",
     "totals",
-    "fail_reasons"
+    "fail_reasons",
+    "status"
   ],
   "properties": {
     "schema_version": {
@@ -29,7 +30,12 @@
     },
     "status": {
       "type": "string",
-      "description": "Optional record flag such as DRAFT or EXAMPLE."
+      "enum": [
+        "DRAFT",
+        "FINAL",
+        "EXAMPLE"
+      ],
+      "description": "Record flag. Required: a verdict must say whether it is DRAFT, FINAL or EXAMPLE; a PASS with no status is not accepted."
     },
     "verdict": {
       "type": "string",
@@ -55,7 +61,8 @@
       "type": "object",
       "required": [
         "ngram",
-        "embedding"
+        "embedding",
+        "canary"
       ],
       "properties": {
         "ngram": {
@@ -78,6 +85,12 @@
             },
             "wrapper_and_import_strip": {
               "type": "boolean"
+            },
+            "short_row_policy": {
+              "type": "string"
+            },
+            "heldout_duplicate_rule": {
+              "type": "string"
             }
           }
         },
@@ -130,9 +143,24 @@
         },
         "canary": {
           "type": "object",
+          "required": [
+            "status",
+            "n_canaries_checked"
+          ],
           "properties": {
             "status": {
-              "type": "string"
+              "type": "string",
+              "enum": [
+                "RUN",
+                "SKIPPED"
+              ],
+              "description": "SKIPPED when no canary GUID was supplied for any heldout set."
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "n_canaries_checked": {
               "type": "integer",
@@ -196,7 +224,11 @@
         "type": "object",
         "required": [
           "heldout_id",
-          "train_id"
+          "train_id",
+          "n_short_train_rows",
+          "n_short_heldout_rows",
+          "hits_heldout_duplicate",
+          "hits_short_exact"
         ],
         "properties": {
           "heldout_id": {
@@ -252,6 +284,22 @@
                 "minimum": 0
               }
             }
+          },
+          "n_short_train_rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "n_short_heldout_rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hits_heldout_duplicate": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hits_short_exact": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       }
@@ -260,7 +308,11 @@
       "type": "object",
       "required": [
         "hits_13gram_content",
-        "hits_13gram_boilerplate_only"
+        "hits_13gram_boilerplate_only",
+        "n_short_train_rows",
+        "n_short_heldout_rows",
+        "hits_heldout_duplicate",
+        "hits_short_exact"
       ],
       "properties": {
         "hits_13gram_content": {
@@ -287,6 +339,22 @@
           "minimum": 0
         },
         "hits_canary": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "n_short_train_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "n_short_heldout_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hits_heldout_duplicate": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hits_short_exact": {
           "type": "integer",
           "minimum": 0
         }
@@ -363,6 +431,10 @@
             "string",
             "null"
           ]
+        },
+        "sha256_verified": {
+          "type": "boolean",
+          "description": "true when the file was read and its digest computed by the tool (a manifest claim that disagrees refuses the run)."
         }
       }
     }
