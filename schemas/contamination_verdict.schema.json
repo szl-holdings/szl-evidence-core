@@ -78,6 +78,17 @@
             },
             "wrapper_and_import_strip": {
               "type": "boolean"
+            },
+            "n_short_train": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "n_short_heldout": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "short_row_rule": {
+              "type": "string"
             }
           }
         },
@@ -252,6 +263,18 @@
                 "minimum": 0
               }
             }
+          },
+          "hits_short_exact": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "n_short_train": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "n_short_heldout": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       }
@@ -287,6 +310,18 @@
           "minimum": 0
         },
         "hits_canary": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hits_short_exact": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "n_short_train": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "n_short_heldout": {
           "type": "integer",
           "minimum": 0
         }

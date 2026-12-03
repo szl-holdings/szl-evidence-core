@@ -140,6 +140,40 @@ def ngrams(toks: list[str], n: int = NGRAM) -> set[tuple[str, ...]]:
     return {tuple(toks[i : i + n]) for i in range(len(toks) - n + 1)}
 
 
+# Short rows cannot emit a 13-gram. n stays locked; these helpers scan the
+# full normalized span instead of loosening n.
+SHORT_CONTAINMENT_MIN = 4
+
+
+def short_span(toks: list[str], n: int = NGRAM) -> tuple[str, ...] | None:
+    if n != NGRAM:
+        raise ValueError(f"n is locked at {NGRAM}; refused n={n}")
+    if not toks or len(toks) >= n:
+        return None
+    return tuple(toks)
+
+
+def span_contained(span: tuple[str, ...], seq: tuple[str, ...]) -> bool:
+    """True if span equals seq, or (when span is long enough) is a contiguous subsequence."""
+    if not span or len(span) > len(seq):
+        return False
+    if span == seq:
+        return True
+    if len(span) < SHORT_CONTAINMENT_MIN:
+        return False
+    n = len(span)
+    return any(seq[i : i + n] == span for i in range(len(seq) - n + 1))
+
+
+def normalize_sha256(value: str | None) -> str | None:
+    if value is None:
+        return None
+    s = str(value).strip().lower()
+    if s.startswith("sha256:"):
+        s = s[len("sha256:") :]
+    return s
+
+
 def df_threshold(n_rows: int) -> int:
     return max(BOILERPLATE_DF_MIN, int(BOILERPLATE_DF_FRAC * n_rows))
 
@@ -575,8 +609,15 @@ class DataSet:
             raise ValueError(f"set {id} has no path and no rows")
         else:
             self.rows = load_jsonl(path)
-            if self.sha256 is None and path.exists():
-                self.sha256 = sha256_file(path)
+            if path.exists():
+                computed = sha256_file(path)
+                declared = normalize_sha256(self.sha256)
+                if declared is not None and declared != computed:
+                    raise ValueError(
+                        f"set {id} sha256 mismatch: manifest {self.sha256} != file {computed}"
+                    )
+                # Always record the hash of the bytes actually scanned.
+                self.sha256 = computed
 
     def to_ref(self) -> dict[str, Any]:
         return {
@@ -600,14 +641,21 @@ def _index_set(ds: DataSet, *, strip: bool) -> dict[str, Any]:
     ids: list[str] = []
     canaries: list[str] = []
     n_short = 0
+    short_index: dict[tuple[str, ...], list[str]] = defaultdict(list)
+    tok_seqs: list[tuple[str, ...]] = []
     for i, r in enumerate(ds.rows):
         rid = row_id(r, ds.id, i)
         ids.append(rid)
         text = extract_ngram_text(r, strip=strip)
         texts.append(text)
-        grams = ngrams(tokens(text))
+        toks = tokens(text)
+        tok_seqs.append(tuple(toks))
+        grams = ngrams(toks)
         if not grams:
             n_short += 1
+            span = short_span(toks)
+            if span is not None:
+                short_index[span].append(rid)
         for g in grams:
             ng_index[g].append(rid)
             df[g] += 1
@@ -628,6 +676,8 @@ def _index_set(ds: DataSet, *, strip: bool) -> dict[str, Any]:
         "stmts": stmts,
         "canaries": canaries,
         "n_short": n_short,
+        "short_index": short_index,
+        "tok_seqs": tok_seqs,
         "df_threshold": df_threshold(len(ds.rows)),
     }
 
@@ -670,19 +720,23 @@ def _compare_pair(
         official_hit = False
         boiler_hit = False
         for g in train_grams_by_row[i]:
-            if tr["df"][g] >= train_thr:
-                boiler_hit = boiler_hit or bool(ev_grams_for.get(g) or ev_raw_index.get(g))
-                continue
+            ev_has = bool(ev_grams_for.get(g) or ev_raw_index.get(g))
             if gram_is_importish(g):
-                boiler_hit = boiler_hit or bool(ev_grams_for.get(g) or ev_raw_index.get(g))
+                boiler_hit = boiler_hit or ev_has
                 continue
             if ev_grams_for.get(g):
-                # filter eval-side DF boilerplate
-                if ev_df.get(g, 0) >= eval_thr:
+                # Boilerplate only if frequent on the heldout side (shared
+                # wrapper) or frequent on BOTH sides. A heldout span copied
+                # many times into train has high train DF and low heldout DF
+                # and is a content hit, not boilerplate.
+                ev_freq = ev_df.get(g, 0) >= eval_thr
+                if ev_freq:
                     boiler_hit = True
                     continue
                 official_hit = True
                 break
+            elif ev_has and tr["df"][g] >= train_thr and ev_raw_df.get(g, 0) >= raw_thr_e:
+                boiler_hit = True
         if not official_hit:
             # raw-side overlap that vanished after strip = boilerplate-only
             raw_grams = ngrams(tokens(extract_ngram_text(r, strip=False)))
@@ -708,6 +762,24 @@ def _compare_pair(
             if ev["stmts"].get(st):
                 stmt_rows.add(rid)
                 content_rows.add(rid)
+
+    # Short rows (< n tokens) produce no 13-grams. Scan them by exact
+    # normalized span, and as a contiguous subsequence of a longer row
+    # when the short span has at least SHORT_CONTAINMENT_MIN tokens.
+    short_rows: set[str] = set()
+    ev_seqs = ev["tok_seqs"]
+    tr_seqs = tr["tok_seqs"]
+    for span, rids in tr["short_index"].items():
+        if any(span_contained(span, seq) for seq in ev_seqs):
+            for srid in rids:
+                short_rows.add(srid)
+                content_rows.add(srid)
+    for span, _rids in ev["short_index"].items():
+        for i, seq in enumerate(tr_seqs):
+            if span_contained(span, seq):
+                srid = tr["ids"][i]
+                short_rows.add(srid)
+                content_rows.add(srid)
 
     # Canaries: a heldout canary GUID must not appear in any train text
     # (raw, so a canary hidden in a system prompt still counts).
@@ -754,6 +826,9 @@ def _compare_pair(
         "hits_exact_statement": len(stmt_rows),
         "hits_embedding": emb_hits,
         "hits_canary": canary_hits,
+        "hits_short_exact": len(short_rows),
+        "n_short_train": tr["n_short"],
+        "n_short_heldout": ev["n_short"],
         "content_vs_boilerplate": {
             "content_rows": len({rid for rid in content_rows if not str(rid).startswith("canary:")}),
             "boilerplate_only_rows": len(boiler_only),
@@ -771,7 +846,6 @@ def _fix_content_count(pair: dict[str, Any], train: DataSet, heldout: DataSet) -
     """
     # We already have content_vs_boilerplate.content_rows as union of fail
     # reasons minus canaries. For hits_13gram_content we recount n-gram only.
-    tr_thr = df_threshold(len(train.rows))
     ev_idx = _index_set(heldout, strip=True)
     ev_thr = ev_idx["df_threshold"]
     train_df: dict[tuple[str, ...], int] = defaultdict(int)
@@ -785,8 +859,10 @@ def _fix_content_count(pair: dict[str, Any], train: DataSet, heldout: DataSet) -
     for gset in row_grams:
         hit = False
         for g in gset:
-            if train_df[g] >= tr_thr or gram_is_importish(g):
+            if gram_is_importish(g):
                 continue
+            # Train-only high DF (duplicated heldout) is a content hit.
+            # Exempt only when the gram is also frequent on the heldout side.
             if ev_idx["ng_index"].get(g) and ev_idx["df"].get(g, 0) < ev_thr:
                 hit = True
                 break
@@ -825,6 +901,8 @@ def run_decontam(
             return None
         return int(sum(v or 0 for v in vals))
 
+    n_short_train = sum(_index_set(t, strip=True)["n_short"] for t in trains)
+    n_short_heldout = sum(_index_set(h, strip=True)["n_short"] for h in heldouts)
     totals = {
         "hits_13gram_content": _sum("hits_13gram_content") or 0,
         "hits_13gram_boilerplate_only": _sum("hits_13gram_boilerplate_only") or 0,
@@ -832,10 +910,17 @@ def run_decontam(
         "hits_exact_statement": _sum("hits_exact_statement") or 0,
         "hits_embedding": _sum("hits_embedding"),
         "hits_canary": _sum("hits_canary") or 0,
+        "hits_short_exact": _sum("hits_short_exact") or 0,
+        "n_short_train": n_short_train,
+        "n_short_heldout": n_short_heldout,
     }
     fail_reasons: list[str] = []
     if totals["hits_13gram_content"]:
         fail_reasons.append(f"{totals['hits_13gram_content']} train row(s) share a content 13-gram with a heldout/eval row")
+    if totals["hits_short_exact"]:
+        fail_reasons.append(
+            f"{totals['hits_short_exact']} train row(s) share a short (<{NGRAM} token) heldout/eval span"
+        )
     if totals["hits_exact_name"]:
         fail_reasons.append(f"{totals['hits_exact_name']} train row(s) share an exact declaration name with a heldout/eval row")
     if totals["hits_exact_statement"]:
@@ -876,12 +961,21 @@ def run_decontam(
                 "status": ngram_run,
                 "normalization": 'NFC, " ".join(text.split()), n=13 locked; system prompts and metadata excluded',
                 "boilerplate_rule": (
-                    f"an n-gram appearing in at least max({BOILERPLATE_DF_MIN}, "
-                    f"{BOILERPLATE_DF_FRAC}*n_rows) rows of a set is ignored; "
+                    f"an n-gram is ignored as boilerplate only if it is import/header-like, "
+                    f"or it appears in at least max({BOILERPLATE_DF_MIN}, "
+                    f"{BOILERPLATE_DF_FRAC}*n_rows) rows of the heldout/eval set "
+                    "(or of both sets); a heldout span copied many times into train is a content hit; "
                     "SFT wrappers and import/open/namespace/section/prelude headers are stripped before matching; "
                     "n is never loosened"
                 ),
                 "wrapper_and_import_strip": True,
+                "n_short_train": n_short_train,
+                "n_short_heldout": n_short_heldout,
+                "short_row_rule": (
+                    "rows shorter than n tokens are scanned by exact normalized-span match; "
+                    f"a short span of at least {SHORT_CONTAINMENT_MIN} tokens also matches as a "
+                    "contiguous subsequence of a longer row; n is not loosened"
+                ),
             },
             "embedding": {
                 "status": emb_status,
@@ -910,7 +1004,9 @@ def run_decontam(
         "fail_reasons": fail_reasons,
         "notes": (
             "n=13 was not loosened. SFT wrappers and import headers were stripped before matching. "
-            "Boilerplate-only 13-gram hits do not fail the gate. "
+            "Boilerplate-only 13-gram hits do not fail the gate; train-only high document frequency "
+            "is not treated as boilerplate. Short rows are scanned by exact span match and are counted "
+            "in methods.ngram.n_short_*. "
             "Embedding similarity, when UNAVAILABLE, is skipped and does not by itself fail or pass the gate. "
             "rotation_verdict maps PASS->CLEAN and FAIL->CONTAMINATED for "
             "SZLHOLDINGS/szl-heldout-rotation-private rotation-schema.json."
@@ -970,6 +1066,7 @@ def build_rotation_summary(verdict: dict[str, Any], receipt_sha256: str, verdict
         pairs = [p for p in verdict["per_heldout"] if p["heldout_id"] == ho["id"]]
         dirty = any(
             p["hits_13gram_content"]
+            or p.get("hits_short_exact")
             or p["hits_exact_name"]
             or p["hits_exact_statement"]
             or (p["hits_embedding"] or 0)
@@ -1017,12 +1114,18 @@ def main(argv: list[str] | None = None) -> int:
         p.error(f"n is locked at {NGRAM}; refusing --n {args.n}. Do not loosen n.")
 
     sets: list[DataSet] = []
-    if args.manifest:
-        sets.extend(load_manifest(args.manifest))
-    for raw in args.train:
-        sets.append(_set_from_path(raw, "train"))
-    for raw in args.heldout:
-        sets.append(_set_from_path(raw, "heldout"))
+    try:
+        if args.manifest:
+            sets.extend(load_manifest(args.manifest))
+        for raw in args.train:
+            sets.append(_set_from_path(raw, "train"))
+        for raw in args.heldout:
+            sets.append(_set_from_path(raw, "heldout"))
+    except ValueError as exc:
+        if "sha256 mismatch" in str(exc).lower():
+            sys.stderr.write(f"error: {exc}\n")
+            return 2
+        raise
 
     trains = [s for s in sets if s.role == "train"]
     heldouts = [s for s in sets if s.role in {"heldout", "eval_only"}]

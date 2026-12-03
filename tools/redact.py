@@ -69,11 +69,11 @@ GITHUB_PAT_RE = re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")
 HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")
 SLACK_TOKEN_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
 ANTHROPIC_KEY_RE = re.compile(r"\bsk-ant-[A-Za-z0-9\-_]{20,}\b")
-OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")
+OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")
 BEARER_RE = re.compile(r"(?i)\b(?:bearer)\s+[A-Za-z0-9\-._~+/]+=*")
-# Generic assigned-token shapes: api_key=..., token=...
+# Generic assigned-token shapes: api_key=..., token=..., including quoted values.
 ASSIGNED_SECRET_RE = re.compile(
-    r"(?i)\b(?:api[_-]?key|auth(?:orization)?|access[_-]?token|secret|token)\s*[:=]\s*([^\s'\"\\]{8,})"
+    r"(?i)\b((?:api[_-]?key|auth(?:orization)?|access[_-]?token|secret|token|password|passwd)\s*[:=]\s*)(['\"]?)([^\s'\"]{8,})\2"
 )
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 # US and simple international. Requires a separator so Lean identifiers are not eaten.
@@ -143,11 +143,29 @@ class RedactionResult:
         }
 
 
+# Placeholders must not themselves be treated as leftover secrets.
+_REDACTED_PLACEHOLDER_RE = re.compile(r"\[REDACTED_[A-Z_]+\]")
+
+
+def residual_high_risk(text: str) -> list[str]:
+    """Return HIGH_RISK kinds still present in text (after stripping placeholders)."""
+    probe = _REDACTED_PLACEHOLDER_RE.sub("", text)
+    leftover: list[str] = []
+    if "-----BEGIN" in probe and "PRIVATE KEY" in probe:
+        leftover.append("PEM_KEY")
+    by_kind = {kind: pat for kind, pat in RULES}
+    for kind in HIGH_RISK:
+        pat = by_kind.get(kind)
+        if pat is not None and pat.search(probe) and kind not in leftover:
+            leftover.append(kind)
+    return leftover
+
+
 def _replace(match: re.Match[str], kind: str) -> str:
     if kind == "ASSIGNED_SECRET":
-        raw = match.group(0)
-        # Keep the key name, wipe the value.
-        return re.sub(r"(?<=[:=\s])[^\s'\"\\]{8,}$", f"[REDACTED_{kind}]", raw)
+        # Keep the key name, operator, and any quotes; wipe the value.
+        prefix, quote = match.group(1), match.group(2) or ""
+        return f"{prefix}{quote}[REDACTED_{kind}]{quote}"
     if kind == "NAME":
         return match.group(0).replace(match.group(1), f"[REDACTED_{kind}]")
     return f"[REDACTED_{kind}]"
@@ -169,15 +187,9 @@ def redact_text(text: str, *, fail_closed: bool = True) -> RedactionResult:
             out, n = pat.subn(_sub, out)
             # subn already applied; kinds appended per match
             _ = n
-        # Fail-closed leftover: PEM begin marker still present, or raw AKIA/ghp_/hf_.
+        # Fail-closed leftover: any HIGH_RISK pattern still present after substitution.
         if fail_closed:
-            leftover = []
-            if "-----BEGIN" in out and "PRIVATE KEY" in out:
-                leftover.append("PEM_KEY")
-            if AWS_KEY_RE.search(out) or GITHUB_TOKEN_RE.search(out) or GITHUB_PAT_RE.search(out):
-                leftover.append("TOKEN")
-            if HF_TOKEN_RE.search(out) or ANTHROPIC_KEY_RE.search(out):
-                leftover.append("TOKEN")
+            leftover = residual_high_risk(out)
             if leftover:
                 return RedactionResult(
                     text="",

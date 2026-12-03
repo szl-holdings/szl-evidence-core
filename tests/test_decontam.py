@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -241,6 +242,136 @@ class DecontamTests(unittest.TestCase):
         emb = decontam.discover_embedder(mode="auto")
         self.assertEqual(getattr(emb, "status"), "UNAVAILABLE")
         self.assertTrue(getattr(emb, "reason"))
+
+
+    def _tmp_sets(self, train_rows, heldout_rows, *, train_sha=None):
+        td = Path(tempfile.mkdtemp(prefix="szl-decontam-reg-"))
+        tpath = td / "train.jsonl"
+        hpath = td / "heldout.jsonl"
+        tpath.write_text("".join(json.dumps(r) + "\n" for r in train_rows), encoding="utf-8")
+        hpath.write_text("".join(json.dumps(r) + "\n" for r in heldout_rows), encoding="utf-8")
+        train = decontam.DataSet(id="reg-train", role="train", path=tpath, sha256=train_sha)
+        held = decontam.DataSet(id="reg-held", role="heldout", path=hpath)
+        return train, held, td
+
+    def test_short_identical_heldout_fails(self):
+        """H1: a short (<13 token) heldout copied into train must fail, not PASS/CLEAN."""
+        text = "What is the capital of France exactly today"
+        self.assertEqual(len(text.split()), 8)
+        train, held, _ = self._tmp_sets(
+            [{"id": "t-short-dup", "text": text}],
+            [{"id": "h-short-dup", "text": text}],
+        )
+        v = decontam.run_decontam([train], [held], embedder=decontam.discover_embedder(mode="off"))
+        self.assertEqual(v["n"], 13)
+        self.assertEqual(v["verdict"], "FAIL", v)
+        self.assertEqual(v["rotation_verdict"], "CONTAMINATED")
+        self.assertGreaterEqual(v["totals"].get("hits_short_exact", 0), 1)
+        self.assertGreaterEqual(v.get("methods", {}).get("ngram", {}).get("n_short_train", 0), 1)
+        self.assertGreaterEqual(v.get("methods", {}).get("ngram", {}).get("n_short_heldout", 0), 1)
+        self.assertTrue(v["fail_reasons"])
+
+    def test_short_rows_n_short_is_reported(self):
+        """H1: n_short must appear in the verdict even when short rows do not match."""
+        v = _run("short_train.jsonl", "short_heldout.jsonl")
+        self.assertGreaterEqual(v["methods"]["ngram"]["n_short_train"], 1)
+        self.assertGreaterEqual(v["methods"]["ngram"]["n_short_heldout"], 1)
+        self.assertEqual(v["totals"]["hits_13gram_content"], 0)
+        self.assertEqual(v["totals"].get("hits_short_exact", 0), 0)
+        self.assertEqual(v["verdict"], "PASS")
+
+    def test_duplicated_heldout_not_boilerplate(self):
+        """H2: a heldout item copied 6 times into a 36-row train is contamination, not boilerplate."""
+        held_text = (
+            "the hidden river-boat boarding token sequence alpha bravo charlie "
+            "delta echo foxtrot golf hotel india juliet kilo"
+        )
+        self.assertGreaterEqual(len(held_text.split()), 13)
+        fillers = [
+            {
+                "id": f"fill-{i}",
+                "text": (
+                    f"unique curriculum drill number {i} covers orange cup permutation "
+                    "cycles with signed river tokens and closed halving bounds today"
+                ),
+            }
+            for i in range(30)
+        ]
+        copies = [{"id": f"dup-{i}", "text": held_text} for i in range(6)]
+        train, held, _ = self._tmp_sets(copies + fillers, [{"id": "hold-dup", "text": held_text}])
+        self.assertEqual(len(train.rows), 36)
+        self.assertEqual(decontam.df_threshold(36), 5)
+        v = decontam.run_decontam([train], [held], embedder=decontam.discover_embedder(mode="off"))
+        self.assertEqual(v["verdict"], "FAIL", v)
+        self.assertEqual(v["rotation_verdict"], "CONTAMINATED")
+        self.assertGreaterEqual(v["totals"]["hits_13gram_content"], 1)
+        # Must not be excused as boilerplate-only.
+        self.assertGreaterEqual(v["totals"]["hits_13gram_content"], v["totals"]["hits_13gram_boilerplate_only"])
+
+    def test_single_heldout_copy_still_fails(self):
+        """H2 control: a single copy of the same heldout text still fails after the DF fix."""
+        held_text = (
+            "the hidden river-boat boarding token sequence alpha bravo charlie "
+            "delta echo foxtrot golf hotel india juliet kilo"
+        )
+        fillers = [
+            {
+                "id": f"fill-{i}",
+                "text": (
+                    f"unique curriculum drill number {i} covers orange cup permutation "
+                    "cycles with signed river tokens and closed halving bounds today"
+                ),
+            }
+            for i in range(35)
+        ]
+        train, held, _ = self._tmp_sets(
+            [{"id": "dup-0", "text": held_text}] + fillers,
+            [{"id": "hold-dup", "text": held_text}],
+        )
+        v = decontam.run_decontam([train], [held], embedder=decontam.discover_embedder(mode="off"))
+        self.assertEqual(v["verdict"], "FAIL", v)
+        self.assertGreaterEqual(v["totals"]["hits_13gram_content"], 1)
+
+    def test_manifest_sha256_mismatch_rejected(self):
+        """H3: a manifest sha256 that does not match the file bytes must not be trusted."""
+        train, held, td = self._tmp_sets(
+            [{"id": "t1", "text": "unique clean train row about orange cup permutation cycles today"}],
+            [{"id": "h1", "text": "unique clean heldout row about river boat schedules tonight"}],
+        )
+        bogus = "0" * 64
+        with self.assertRaises(ValueError) as ctx:
+            decontam.DataSet(
+                id="pin-train-bad",
+                role="train",
+                path=train.path,
+                sha256=bogus,
+            )
+        self.assertIn("sha256", str(ctx.exception).lower())
+        man = td / "pins.json"
+        man.write_text(json.dumps({
+            "sets": [
+                {
+                    "id": "pin-train",
+                    "role": "train",
+                    "repo": "SZLHOLDINGS/example-train",
+                    "revision": "deadbeef",
+                    "sha256": bogus,
+                    "path": str(train.path),
+                },
+                {
+                    "id": "pin-hold",
+                    "role": "heldout",
+                    "sha256": decontam.sha256_file(held.path),
+                    "path": str(held.path),
+                },
+            ]
+        }), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            decontam.load_manifest(man)
+        out = td / "verdict.json"
+        rc = decontam.main(["--manifest", str(man), "--out", str(out), "--embedder", "off"])
+        self.assertEqual(rc, 2)
+        self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":
