@@ -1,0 +1,370 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://szl.holdings/schemas/contamination_verdict.v1.json",
+  "title": "SZL contamination_verdict.json",
+  "description": "Per-train-run decontamination verdict. n is locked at 13 and must never be loosened.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "generated_at",
+    "verdict",
+    "rotation_verdict",
+    "n",
+    "methods",
+    "thresholds",
+    "train_sets",
+    "heldout_sets",
+    "per_heldout",
+    "totals",
+    "fail_reasons"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "generated_at": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string",
+      "description": "Optional record flag such as DRAFT or EXAMPLE."
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "FAIL"
+      ]
+    },
+    "rotation_verdict": {
+      "type": "string",
+      "enum": [
+        "CLEAN",
+        "CONTAMINATED"
+      ]
+    },
+    "n": {
+      "const": 13
+    },
+    "n_locked": {
+      "const": true
+    },
+    "methods": {
+      "type": "object",
+      "required": [
+        "ngram",
+        "embedding"
+      ],
+      "properties": {
+        "ngram": {
+          "type": "object",
+          "required": [
+            "n"
+          ],
+          "properties": {
+            "n": {
+              "const": 13
+            },
+            "status": {
+              "type": "string"
+            },
+            "normalization": {
+              "type": "string"
+            },
+            "boilerplate_rule": {
+              "type": "string"
+            },
+            "wrapper_and_import_strip": {
+              "type": "boolean"
+            }
+          }
+        },
+        "embedding": {
+          "type": "object",
+          "required": [
+            "status"
+          ],
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "RUN",
+                "RAN",
+                "UNAVAILABLE",
+                "SKIPPED"
+              ]
+            },
+            "backend": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "threshold": {
+              "type": "number"
+            },
+            "unavailable_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "remote_api": {
+              "type": "boolean"
+            }
+          }
+        },
+        "canary": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string"
+            },
+            "n_canaries_checked": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "n_canaries_found_in_train": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "thresholds": {
+      "type": "object",
+      "required": [
+        "ngram_n"
+      ],
+      "properties": {
+        "ngram_n": {
+          "const": 13
+        },
+        "boilerplate_df_frac": {
+          "type": "number"
+        },
+        "boilerplate_df_min": {
+          "type": "integer"
+        },
+        "boilerplate_df_fraction": {
+          "type": "number"
+        },
+        "boilerplate_df_minimum": {
+          "type": "integer"
+        },
+        "embedding_cosine": {
+          "type": "number"
+        }
+      }
+    },
+    "train_sets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/dataset_ref"
+      }
+    },
+    "heldout_sets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/dataset_ref"
+      }
+    },
+    "heldouts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/dataset_ref"
+      }
+    },
+    "per_heldout": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "heldout_id",
+          "train_id"
+        ],
+        "properties": {
+          "heldout_id": {
+            "type": "string"
+          },
+          "train_id": {
+            "type": "string"
+          },
+          "n_train_rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "n_heldout_rows": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hits_13gram_content": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hits_13gram_boilerplate_only": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hits_exact_name": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hits_exact_statement": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "hits_embedding": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "hits_canary": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "content_vs_boilerplate": {
+            "type": "object",
+            "properties": {
+              "content_rows": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "boilerplate_only_rows": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      }
+    },
+    "totals": {
+      "type": "object",
+      "required": [
+        "hits_13gram_content",
+        "hits_13gram_boilerplate_only"
+      ],
+      "properties": {
+        "hits_13gram_content": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hits_13gram_boilerplate_only": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hits_exact_name": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hits_exact_statement": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hits_embedding": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "hits_canary": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "content_vs_boilerplate": {
+      "type": "object"
+    },
+    "fail_reasons": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "notes": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "digest": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "dataset_ref": {
+      "type": "object",
+      "required": [
+        "id",
+        "role"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sha256": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "train",
+            "heldout",
+            "eval_only"
+          ]
+        },
+        "n_rows": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "canary_guid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

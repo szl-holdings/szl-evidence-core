@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://szl.holdings/schemas/lineage.v1.json",
+  "title": "SZL lineage/<model>.json",
+  "description": "Dataset and base-model lineage for a training run. Consumed by Kamay's provenance/signing release gate (FP-5/FP-7).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "model_name",
+    "base_model",
+    "datasets",
+    "contamination_verdict",
+    "training_receipt",
+    "license_rights_refs",
+    "release_gate",
+    "example"
+  ],
+  "properties": {
+    "schema": { "const": "szl.lineage/v1" },
+    "schema_version": { "type": "string", "minLength": 1 },
+    "example": {
+      "type": "boolean",
+      "description": "true if this file is a worked EXAMPLE and must not be treated as a real release lineage."
+    },
+    "model_name": { "type": "string", "minLength": 1 },
+    "model_registry_ref": {
+      "type": ["string", "null"],
+      "description": "Name as listed in /workspace/chakana/model-names/REGISTRY.md, when applicable."
+    },
+    "base_model": {
+      "type": "object",
+      "required": ["repo", "revision"],
+      "properties": {
+        "repo": { "type": "string" },
+        "revision": { "type": "string" },
+        "sha256": { "type": ["string", "null"] },
+        "license": { "type": ["string", "null"] }
+      }
+    },
+    "datasets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["repo", "revision", "sha256", "role"],
+        "properties": {
+          "id": { "type": "string" },
+          "repo": { "type": "string" },
+          "revision": { "type": "string" },
+          "sha256": { "type": "string" },
+          "role": { "type": "string", "enum": ["train", "heldout", "eval_only"] },
+          "rights_status": { "type": ["string", "null"] },
+          "license": { "type": ["string", "null"] },
+          "rights_ref": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "contamination_verdict": {
+      "type": "object",
+      "required": ["digest", "verdict"],
+      "properties": {
+        "path": { "type": ["string", "null"] },
+        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "verdict": { "type": "string", "enum": ["PASS", "FAIL", "PENDING", "EXAMPLE"] },
+        "n": { "const": 13 },
+        "embedding_status": { "type": ["string", "null"] }
+      }
+    },
+    "training_receipt": {
+      "type": "object",
+      "required": ["digest"],
+      "properties": {
+        "path": { "type": ["string", "null"] },
+        "digest": { "type": "string", "pattern": "^(sha256:[0-9a-f]{64}|PENDING|EXAMPLE)$" },
+        "run_id": { "type": ["string", "null"] }
+      }
+    },
+    "license_rights_refs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Paths or URLs to rights gates, NOTICE files, and license texts used for this run."
+    },
+    "release_gate": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["HOLD", "PASS", "FAIL", "PENDING", "EXAMPLE"]
+        },
+        "publication_eligible": { "type": "boolean" },
+        "notes": { "type": ["string", "null"] }
+      }
+    },
+    "generated_at": { "type": ["string", "null"], "format": "date-time" },
+    "notes": { "type": ["string", "null"] }
+  }
+}
