@@ -1,0 +1,1055 @@
+#!/usr/bin/env python3
+"""13-gram + local-embedding decontamination against pinned train sets and frozen heldouts.
+
+Reuse of the Lean regen gate policy (n=13, never loosened):
+  /workspace/szl-db-audit/lean-regen-gate-2026-11-26/scripts/run_gate.py
+  GATE.md: strip SFT wrappers and import headers, then re-run at the same n.
+
+Embeddings, if used, must be a local sentence-transformers model already on
+disk or a local Ollama embedding tag. No remote APIs. No bulk weight
+downloads. If no local embedder is present, the embedding method is
+UNAVAILABLE and the n-gram verdict still stands.
+
+Usage (train vs frozen heldouts):
+  python tools/decontam.py --train train.jsonl --heldout holdout.jsonl --out verdict.json
+
+Usage (Rikuy rotation batch vs pinned trains):
+  python tools/decontam.py --train pins/train_a.jsonl --train pins/train_b.jsonl \\
+      --heldout new_cycle_probes.jsonl --manifest pins.json --out verdict.json \\
+      --rotation-summary rotation_decontam.json
+
+A pins manifest is a JSON object with a "sets" array. Each set may have
+id, role (train|heldout|eval_only), repo, revision, sha256, path, canary_guid.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import unicodedata
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable, Protocol
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+
+SCHEMA_VERSION = "1.0.0"
+NGRAM = 13
+BOILERPLATE_DF_FRAC = 0.05
+BOILERPLATE_DF_MIN = 5
+DEFAULT_EMBED_THRESHOLD = 0.85
+
+# Shared SFT wrapper used by the CPU-regen proof-pair format. Must not
+# count as contamination between train and holdout. (From run_gate.py.)
+WRAPPER_RE = re.compile(
+    r"Complete this Lean 4 declaration with a sorry-free proof\. "
+    r"Do not add axioms\. Do not claim a conjecture is proven\. "
+    r"Use only the given imports and the estate kernel\.?\s*",
+    re.I,
+)
+FENCE_RE = re.compile(r"```(?:lean4?|python|code)?\s*\n(.*?)```", re.S | re.I)
+FILE_DECL_RE = re.compile(
+    r"File:\s*\S+\s*Declaration:\s*(?:theorem|lemma|def)\s+\S+",
+    re.I,
+)
+# Lean / module import and section headers. Stripped before matching.
+IMPORT_LINE_RE = re.compile(
+    r"(?m)^\s*(?:import|open|namespace|section|end|prelude)\b[^\n]*\n?"
+)
+IMPORTISH = {
+    "import",
+    "open",
+    "namespace",
+    "section",
+    "end",
+    "prelude",
+    "mathlib",
+    "std",
+    "init",
+    "lean",
+}
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_'.]*$")
+_HEADER_NAME_RE = re.compile(
+    r"(?m)^\s*(?:theorem|lemma|def|instance|abbrev|example)\s+([A-Za-z_][A-Za-z0-9_'.]*)"
+)
+
+KNOWN_OLLAMA_EMBED_TAGS = (
+    "nomic-embed-text",
+    "all-minilm",
+    "mxbai-embed-large",
+    "snowflake-arctic-embed",
+    "bge-m3",
+    "bge-large",
+    "qwen3-embedding",
+    "nomic-embed-text:latest",
+    "all-minilm:latest",
+)
+
+
+# ---------------------------------------------------------------------------
+# Text and n-grams (ported from run_gate.py, plus import-header strip)
+# ---------------------------------------------------------------------------
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def load_jsonl(path: Path) -> list[dict]:
+    rows: list[dict] = []
+    with path.open() as f:
+        for i, line in enumerate(f):
+            if not line.strip():
+                continue
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                obj = {"_value": obj}
+            obj["_src_line"] = i
+            obj["_src_file"] = str(path)
+            rows.append(obj)
+    return rows
+
+
+def ws_norm(s: str) -> str:
+    s = unicodedata.normalize("NFC", s)
+    return " ".join(s.split())
+
+
+def tokens(s: str) -> list[str]:
+    t = ws_norm(s)
+    return t.split() if t else []
+
+
+def ngrams(toks: list[str], n: int = NGRAM) -> set[tuple[str, ...]]:
+    if n != NGRAM:
+        raise ValueError(f"n is locked at {NGRAM}; refused n={n}")
+    if len(toks) < n:
+        return set()
+    return {tuple(toks[i : i + n]) for i in range(len(toks) - n + 1)}
+
+
+def df_threshold(n_rows: int) -> int:
+    return max(BOILERPLATE_DF_MIN, int(BOILERPLATE_DF_FRAC * n_rows))
+
+
+def _collect_strings(obj: Any, into: list[str], depth: int = 0) -> None:
+    if depth > 8 or obj is None:
+        return
+    if isinstance(obj, str):
+        s = obj.strip()
+        if s and not s.startswith("sha256:") and len(s) >= 8:
+            into.append(s)
+        return
+    if isinstance(obj, (int, float, bool)):
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).startswith("_"):
+                continue
+            _collect_strings(v, into, depth + 1)
+        return
+    if isinstance(obj, (list, tuple)):
+        for v in obj:
+            _collect_strings(v, into, depth + 1)
+
+
+def extract_text(row: dict) -> str:
+    parts: list[str] = []
+    msgs = row.get("messages")
+    if isinstance(msgs, list):
+        for m in msgs:
+            if isinstance(m, dict) and m.get("content"):
+                parts.append(str(m["content"]))
+            elif isinstance(m, str):
+                parts.append(m)
+    _collect_strings({k: v for k, v in row.items() if k != "messages" and not str(k).startswith("_")}, parts)
+    seen: set[str] = set()
+    uniq: list[str] = []
+    for p in parts:
+        if p not in seen:
+            seen.add(p)
+            uniq.append(p)
+    return "\n".join(uniq)
+
+
+def strip_boilerplate(text: str) -> str:
+    """Strip SFT wrappers and import/header lines. Does not loosen n."""
+    text = WRAPPER_RE.sub(" ", text)
+    text = FILE_DECL_RE.sub(" ", text)
+    text = IMPORT_LINE_RE.sub("", text)
+    return text
+
+
+def extract_ngram_text(row: dict, *, strip: bool = True) -> str:
+    """Text used for 13-gram overlap.
+
+    Uses chat user/assistant content (not the system prompt) plus Lean
+    headers / fenced bodies / standard question fields. Metadata is
+    excluded so a shared curriculum wrapper cannot make every train row
+    overlap every holdout row.
+    """
+    parts: list[str] = []
+    msgs = row.get("messages")
+    if isinstance(msgs, list) and msgs:
+        for m in msgs:
+            if not isinstance(m, dict):
+                if isinstance(m, str) and m.strip():
+                    parts.append(m)
+                continue
+            role = str(m.get("role") or "").lower()
+            if role in {"system", "developer"}:
+                continue
+            if m.get("content"):
+                parts.append(str(m["content"]))
+    md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    for k in (
+        "header", "block_text", "text", "question", "problem", "prompt",
+        "statement", "input", "instruction", "query", "goal", "code",
+        "canonical_solution", "prompt_text", "task", "body", "stem",
+        "probe", "completion", "response",
+    ):
+        for src in (row, md):
+            v = src.get(k) if isinstance(src, dict) else None
+            if isinstance(v, str) and v.strip():
+                parts.append(v.strip())
+    for k in ("choices", "options", "endings"):
+        v = row.get(k)
+        if isinstance(v, list):
+            parts.extend(str(x) for x in v if x)
+        elif isinstance(v, dict):
+            for vv in v.values():
+                if isinstance(vv, list):
+                    parts.extend(str(x) for x in vv if x)
+                elif isinstance(vv, str):
+                    parts.append(vv)
+    if not parts:
+        parts.append(extract_text(row))
+    text = "\n".join(parts)
+    if strip:
+        text = strip_boilerplate(text)
+        fences = FENCE_RE.findall(text)
+        if fences:
+            lean_extra: list[str] = []
+            for k in ("header", "block_text"):
+                for src in (row, md):
+                    v = src.get(k) if isinstance(src, dict) else None
+                    if isinstance(v, str) and v.strip():
+                        lean_extra.append(strip_boilerplate(v.strip()))
+            text = "\n".join(fences + lean_extra)
+            text = strip_boilerplate(text)
+    return text
+
+
+def row_id(row: dict, fallback_prefix: str, idx: int) -> str:
+    for k in ("id", "name", "decl", "row_key", "uid", "example_id", "task_id", "probe_id"):
+        v = row.get(k)
+        if v:
+            return str(v)
+        md = row.get("metadata") or {}
+        if isinstance(md, dict) and md.get(k):
+            return str(md[k])
+    return f"{fallback_prefix}:{idx}"
+
+
+def row_canary(row: dict) -> str | None:
+    for k in ("canary_guid", "canary", "guid"):
+        v = row.get(k)
+        if v:
+            return str(v)
+        md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        if md.get(k):
+            return str(md[k])
+    return None
+
+
+def decl_name(row: dict) -> str | None:
+    md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    for k in ("decl", "name"):
+        v = row.get(k) or md.get(k)
+        if isinstance(v, str) and _IDENT_RE.match(v.strip()):
+            return v.strip()
+    for src in (
+        row.get("header"),
+        md.get("header"),
+        row.get("block_text"),
+        md.get("block_text"),
+    ):
+        if not src:
+            continue
+        m = _HEADER_NAME_RE.search(str(src))
+        if m:
+            return m.group(1)
+    full = extract_text(row)
+    for fence in FENCE_RE.findall(full):
+        m = _HEADER_NAME_RE.search(fence)
+        if m:
+            return m.group(1)
+    return None
+
+
+def statements_from(row: dict) -> set[str]:
+    out: set[str] = set()
+    md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    sources = [
+        row.get("header"),
+        md.get("header"),
+        row.get("block_text"),
+        md.get("block_text"),
+    ]
+    sources.extend(FENCE_RE.findall(extract_text(row)))
+    for raw in sources:
+        if not raw:
+            continue
+        s = str(raw)
+        for m in re.finditer(
+            r"((?:theorem|lemma)\s+[A-Za-z_][A-Za-z0-9_'.][^\n]*?)\s*(?::=|:=|sorry|by\b)",
+            s,
+            flags=re.S,
+        ):
+            norm = ws_norm(m.group(1))
+            if len(norm.split()) >= 6:
+                out.add(norm)
+        for line in s.splitlines():
+            line = line.strip()
+            if re.match(r"^(theorem|lemma)\s+[A-Za-z_]", line):
+                line = re.sub(r"\s*(:=|sorry|by\b).*$", "", line)
+                norm = ws_norm(line)
+                if len(norm.split()) >= 6:
+                    out.add(norm)
+    return out
+
+
+def gram_is_importish(gram: tuple[str, ...]) -> bool:
+    hits = sum(1 for t in gram if t.lower().strip(".,;:()") in IMPORTISH)
+    return hits >= max(6, int(0.5 * len(gram)))
+
+
+# ---------------------------------------------------------------------------
+# Local embedder (pluggable; never downloads; never calls a remote API)
+# ---------------------------------------------------------------------------
+
+class Embedder(Protocol):
+    backend: str
+    model: str
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        ...
+
+
+class UnavailableEmbedder:
+    def __init__(self, reason: str) -> None:
+        self.backend = None
+        self.model = None
+        self.reason = reason
+        self.status = "UNAVAILABLE"
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        raise RuntimeError(f"embedder UNAVAILABLE: {self.reason}")
+
+
+class CallableEmbedder:
+    """Test hook / plugin: any callable texts -> list of vectors."""
+
+    def __init__(self, fn, backend: str = "plugin", model: str = "plugin") -> None:
+        self._fn = fn
+        self.backend = backend
+        self.model = model
+        self.status = "RUN"
+        self.reason = None
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        return self._fn(texts)
+
+
+def _ollama_tags(host: str = "http://127.0.0.1:11434") -> list[str]:
+    # Local daemon only. No pull, no remote host by default.
+    if not host.startswith("http://127.0.0.1") and not host.startswith("http://localhost"):
+        raise ValueError(f"refusing non-local Ollama host: {host}")
+    try:
+        req = Request(host.rstrip("/") + "/api/tags", method="GET")
+        with urlopen(req, timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        names = []
+        for m in data.get("models") or []:
+            name = m.get("name") or m.get("model")
+            if name:
+                names.append(str(name))
+        return names
+    except (URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+        # Fall back to `ollama list` if the HTTP API is down.
+        try:
+            proc = subprocess.run(
+                ["ollama", "list"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return []
+        tags = []
+        for i, line in enumerate(proc.stdout.splitlines()):
+            if i == 0 and line.lower().startswith("name"):
+                continue
+            parts = line.split()
+            if parts:
+                tags.append(parts[0])
+        return tags
+
+
+def _pick_ollama_tag(tags: list[str], requested: str | None) -> str | None:
+    if requested:
+        if requested in tags or f"{requested}:latest" in tags:
+            return requested if requested in tags else f"{requested}:latest"
+        return None
+    lower = {t.lower(): t for t in tags}
+    for cand in KNOWN_OLLAMA_EMBED_TAGS:
+        if cand.lower() in lower:
+            return lower[cand.lower()]
+        # prefix match, e.g. nomic-embed-text:v1
+        for t, orig in lower.items():
+            if t.startswith(cand.lower().split(":")[0]):
+                return orig
+    return None
+
+
+class OllamaEmbedder:
+    def __init__(self, tag: str, host: str = "http://127.0.0.1:11434") -> None:
+        if not host.startswith("http://127.0.0.1") and not host.startswith("http://localhost"):
+            raise ValueError(f"refusing non-local Ollama host: {host}")
+        self.backend = "ollama"
+        self.model = tag
+        self.host = host
+        self.status = "RUN"
+        self.reason = None
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        vecs: list[list[float]] = []
+        url = self.host.rstrip("/") + "/api/embeddings"
+        for t in texts:
+            payload = json.dumps({"model": self.model, "prompt": t}).encode("utf-8")
+            req = Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+            with urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            vec = data.get("embedding")
+            if not isinstance(vec, list):
+                raise RuntimeError(f"ollama returned no embedding for tag {self.model}")
+            vecs.append([float(x) for x in vec])
+        return vecs
+
+
+class SentenceTransformersEmbedder:
+    def __init__(self, model_path: str) -> None:
+        path = Path(model_path)
+        if not path.exists():
+            raise FileNotFoundError(f"local sentence-transformers path does not exist: {model_path}")
+        # Import only after the path check. Force offline so nothing is fetched.
+        try:
+            from sentence_transformers import SentenceTransformer  # type: ignore
+        except ImportError as e:
+            raise RuntimeError("sentence-transformers is not installed") from e
+        self.backend = "sentence-transformers"
+        self.model = str(path)
+        self.status = "RUN"
+        self.reason = None
+        # local_files_only / local path: no download
+        self._model = SentenceTransformer(str(path), local_files_only=True)
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        arr = self._model.encode(texts, convert_to_numpy=True, show_progress_bar=False)
+        return [row.tolist() for row in arr]
+
+
+def discover_embedder(
+    *,
+    mode: str = "auto",
+    ollama_tag: str | None = None,
+    ollama_host: str = "http://127.0.0.1:11434",
+    st_model_path: str | None = None,
+    plugin: Embedder | None = None,
+) -> Embedder:
+    """Return a local embedder or an UnavailableEmbedder. Never downloads."""
+    if plugin is not None:
+        return plugin
+    if mode in {"off", "none", "skip"}:
+        return UnavailableEmbedder("embedder disabled by --embedder off")
+    if mode in {"auto", "sentence-transformers"} and st_model_path:
+        try:
+            return SentenceTransformersEmbedder(st_model_path)
+        except Exception as exc:
+            if mode == "sentence-transformers":
+                return UnavailableEmbedder(
+                    f"sentence-transformers path unusable ({type(exc).__name__}: {exc})"
+                )
+            # auto: fall through to ollama
+    elif mode == "sentence-transformers":
+        return UnavailableEmbedder(
+            "no local sentence-transformers path given; refused to download weights"
+        )
+    if mode in {"auto", "ollama"}:
+        try:
+            tags = _ollama_tags(ollama_host)
+        except ValueError as exc:
+            return UnavailableEmbedder(str(exc))
+        tag = _pick_ollama_tag(tags, ollama_tag)
+        if tag:
+            return OllamaEmbedder(tag, host=ollama_host)
+        if mode == "ollama":
+            if ollama_tag:
+                return UnavailableEmbedder(
+                    f"requested Ollama tag {ollama_tag!r} is not present locally; refused to pull"
+                )
+            return UnavailableEmbedder(
+                "ollama is reachable but no known embedding tag is present locally; refused to pull"
+            )
+        return UnavailableEmbedder(
+            "no local embedder: sentence-transformers not configured and no local Ollama embedding tag"
+            + ("" if tags or not tags else "")
+        )
+    return UnavailableEmbedder(f"unknown embedder mode {mode!r}")
+
+
+def cosine(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    try:
+        import numpy as np
+
+        va = np.asarray(a, dtype="float64")
+        vb = np.asarray(b, dtype="float64")
+        na = float(np.linalg.norm(va))
+        nb = float(np.linalg.norm(vb))
+        if na == 0.0 or nb == 0.0:
+            return 0.0
+        return float(va.dot(vb) / (na * nb))
+    except ImportError:
+        dot = sum(x * y for x, y in zip(a, b))
+        na = sum(x * x for x in a) ** 0.5
+        nb = sum(y * y for y in b) ** 0.5
+        if na == 0.0 or nb == 0.0:
+            return 0.0
+        return dot / (na * nb)
+
+
+# ---------------------------------------------------------------------------
+# Sets and overlap
+# ---------------------------------------------------------------------------
+
+class DataSet:
+    def __init__(
+        self,
+        *,
+        id: str,
+        role: str,
+        path: Path | None,
+        repo: str | None = None,
+        revision: str | None = None,
+        sha256: str | None = None,
+        canary_guid: str | None = None,
+        rows: list[dict] | None = None,
+    ) -> None:
+        if role not in {"train", "heldout", "eval_only"}:
+            raise ValueError(f"invalid role {role!r}")
+        self.id = id
+        self.role = role
+        self.path = path
+        self.repo = repo
+        self.revision = revision
+        self.sha256 = sha256
+        self.canary_guid = canary_guid
+        if rows is not None:
+            self.rows = rows
+        elif path is None:
+            raise ValueError(f"set {id} has no path and no rows")
+        else:
+            self.rows = load_jsonl(path)
+            if self.sha256 is None and path.exists():
+                self.sha256 = sha256_file(path)
+
+    def to_ref(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "path": str(self.path) if self.path else None,
+            "repo": self.repo,
+            "revision": self.revision,
+            "sha256": self.sha256,
+            "role": self.role,
+            "n_rows": len(self.rows),
+            "canary_guid": self.canary_guid,
+        }
+
+
+def _index_set(ds: DataSet, *, strip: bool) -> dict[str, Any]:
+    ng_index: dict[tuple[str, ...], list[str]] = defaultdict(list)
+    df: dict[tuple[str, ...], int] = defaultdict(int)
+    names: dict[str, list[str]] = defaultdict(list)
+    stmts: dict[str, list[str]] = defaultdict(list)
+    texts: list[str] = []
+    ids: list[str] = []
+    canaries: list[str] = []
+    n_short = 0
+    for i, r in enumerate(ds.rows):
+        rid = row_id(r, ds.id, i)
+        ids.append(rid)
+        text = extract_ngram_text(r, strip=strip)
+        texts.append(text)
+        grams = ngrams(tokens(text))
+        if not grams:
+            n_short += 1
+        for g in grams:
+            ng_index[g].append(rid)
+            df[g] += 1
+        dn = decl_name(r)
+        if dn:
+            names[dn].append(rid)
+        for st in statements_from(r):
+            stmts[st].append(rid)
+        c = row_canary(r) or ds.canary_guid
+        if c:
+            canaries.append(c)
+    return {
+        "ids": ids,
+        "texts": texts,
+        "ng_index": ng_index,
+        "df": df,
+        "names": names,
+        "stmts": stmts,
+        "canaries": canaries,
+        "n_short": n_short,
+        "df_threshold": df_threshold(len(ds.rows)),
+    }
+
+
+def _compare_pair(
+    train: DataSet,
+    heldout: DataSet,
+    *,
+    embedder: Embedder,
+    embed_threshold: float,
+) -> dict[str, Any]:
+    tr = _index_set(train, strip=True)
+    ev = _index_set(heldout, strip=True)
+    # Unstripped indexes, used only for the boilerplate-only split.
+    tr_raw = _index_set(train, strip=False)
+    ev_raw = _index_set(heldout, strip=False)
+    train_thr = tr["df_threshold"]
+    eval_thr = ev["df_threshold"]
+
+    content_rows: set[str] = set()
+    boiler_rows: set[str] = set()
+    name_rows: set[str] = set()
+    stmt_rows: set[str] = set()
+
+    # Per train row, official 13-gram (stripped, DF-filtered, not importish).
+    train_grams_by_row: list[set[tuple[str, ...]]] = []
+    for r in train.rows:
+        train_grams_by_row.append(ngrams(tokens(extract_ngram_text(r, strip=True))))
+
+    ev_grams_for = ev["ng_index"]
+    ev_df = ev["df"]
+    ev_raw_index = ev_raw["ng_index"]
+    ev_raw_df = ev_raw["df"]
+    tr_raw_df = tr_raw["df"]
+    raw_thr_t = tr_raw["df_threshold"]
+    raw_thr_e = ev_raw["df_threshold"]
+
+    for i, r in enumerate(train.rows):
+        rid = tr["ids"][i]
+        official_hit = False
+        boiler_hit = False
+        for g in train_grams_by_row[i]:
+            if tr["df"][g] >= train_thr:
+                boiler_hit = boiler_hit or bool(ev_grams_for.get(g) or ev_raw_index.get(g))
+                continue
+            if gram_is_importish(g):
+                boiler_hit = boiler_hit or bool(ev_grams_for.get(g) or ev_raw_index.get(g))
+                continue
+            if ev_grams_for.get(g):
+                # filter eval-side DF boilerplate
+                if ev_df.get(g, 0) >= eval_thr:
+                    boiler_hit = True
+                    continue
+                official_hit = True
+                break
+        if not official_hit:
+            # raw-side overlap that vanished after strip = boilerplate-only
+            raw_grams = ngrams(tokens(extract_ngram_text(r, strip=False)))
+            for g in raw_grams:
+                if ev_raw_index.get(g):
+                    if tr_raw_df[g] >= raw_thr_t or ev_raw_df.get(g, 0) >= raw_thr_e or gram_is_importish(g):
+                        boiler_hit = True
+                    else:
+                        # raw content overlap that strip removed? still treat as
+                        # boilerplate if the gram itself is wrapper-like, else
+                        # it should already have been in the stripped set.
+                        boiler_hit = True
+        if official_hit:
+            content_rows.add(rid)
+        elif boiler_hit:
+            boiler_rows.add(rid)
+
+        dn = decl_name(r)
+        if dn and ev["names"].get(dn):
+            name_rows.add(rid)
+            content_rows.add(rid)
+        for st in statements_from(r):
+            if ev["stmts"].get(st):
+                stmt_rows.add(rid)
+                content_rows.add(rid)
+
+    # Canaries: a heldout canary GUID must not appear in any train text
+    # (raw, so a canary hidden in a system prompt still counts).
+    canary_hits = 0
+    canaries = list(dict.fromkeys(ev["canaries"] + ([heldout.canary_guid] if heldout.canary_guid else [])))
+    if canaries:
+        haystacks = []
+        for r in train.rows:
+            haystacks.append(extract_text(r))
+        blob = "\n".join(haystacks)
+        for c in canaries:
+            if c and c in blob:
+                canary_hits += 1
+                content_rows.add(f"canary:{c}")
+
+    # Embeddings on stripped text
+    emb_hits: int | None
+    if getattr(embedder, "status", "UNAVAILABLE") == "RUN":
+        t_vecs = embedder.embed(tr["texts"]) if tr["texts"] else []
+        e_vecs = embedder.embed(ev["texts"]) if ev["texts"] else []
+        emb_rows = 0
+        for i, tv in enumerate(t_vecs):
+            for evv in e_vecs:
+                if cosine(tv, evv) >= embed_threshold:
+                    emb_rows += 1
+                    content_rows.add(tr["ids"][i])
+                    break
+        emb_hits = emb_rows
+    else:
+        emb_hits = None
+
+    # boilerplate_only must not also be content
+    boiler_only = boiler_rows - content_rows
+    return {
+        "heldout_id": heldout.id,
+        "train_id": train.id,
+        "n_train_rows": len(train.rows),
+        "n_heldout_rows": len(heldout.rows),
+        "hits_13gram_content": len(content_rows - {x for x in content_rows if str(x).startswith("canary:")} - name_rows - stmt_rows)
+        if False
+        else len({rid for rid in content_rows if not str(rid).startswith("canary:")} - (set() if True else set())),
+        "hits_13gram_boilerplate_only": len(boiler_only),
+        "hits_exact_name": len(name_rows),
+        "hits_exact_statement": len(stmt_rows),
+        "hits_embedding": emb_hits,
+        "hits_canary": canary_hits,
+        "content_vs_boilerplate": {
+            "content_rows": len({rid for rid in content_rows if not str(rid).startswith("canary:")}),
+            "boilerplate_only_rows": len(boiler_only),
+        },
+        "_content_row_ids": sorted({rid for rid in content_rows if not str(rid).startswith("canary:")}),
+    }
+
+
+def _fix_content_count(pair: dict[str, Any], train: DataSet, heldout: DataSet) -> dict[str, Any]:
+    """Recompute hits_13gram_content as rows with a stripped, non-boilerplate 13-gram hit.
+
+    The compare function folds name/statement/embedding into content_rows for
+    fail decisions. The published 13-gram content count should be the n-gram
+    hits only. Recompute here so the schema field means what it says.
+    """
+    # We already have content_vs_boilerplate.content_rows as union of fail
+    # reasons minus canaries. For hits_13gram_content we recount n-gram only.
+    tr_thr = df_threshold(len(train.rows))
+    ev_idx = _index_set(heldout, strip=True)
+    ev_thr = ev_idx["df_threshold"]
+    train_df: dict[tuple[str, ...], int] = defaultdict(int)
+    row_grams: list[set[tuple[str, ...]]] = []
+    for r in train.rows:
+        g = ngrams(tokens(extract_ngram_text(r, strip=True)))
+        row_grams.append(g)
+        for gram in g:
+            train_df[gram] += 1
+    ngram_rows = 0
+    for gset in row_grams:
+        hit = False
+        for g in gset:
+            if train_df[g] >= tr_thr or gram_is_importish(g):
+                continue
+            if ev_idx["ng_index"].get(g) and ev_idx["df"].get(g, 0) < ev_thr:
+                hit = True
+                break
+        if hit:
+            ngram_rows += 1
+    pair["hits_13gram_content"] = ngram_rows
+    return pair
+
+
+def run_decontam(
+    trains: list[DataSet],
+    heldouts: list[DataSet],
+    *,
+    embedder: Embedder,
+    embed_threshold: float = DEFAULT_EMBED_THRESHOLD,
+    status: str = "DRAFT",
+) -> dict[str, Any]:
+    if not trains:
+        raise ValueError("at least one train set is required")
+    if not heldouts:
+        raise ValueError("at least one heldout/eval set is required")
+    emb_status = getattr(embedder, "status", "UNAVAILABLE")
+    emb_reason = getattr(embedder, "reason", None)
+    per: list[dict[str, Any]] = []
+    for ho in heldouts:
+        for tr in trains:
+            pair = _compare_pair(tr, ho, embedder=embedder, embed_threshold=embed_threshold)
+            pair = _fix_content_count(pair, tr, ho)
+            # drop internal keys from published pair
+            pair.pop("_content_row_ids", None)
+            per.append(pair)
+
+    def _sum(field: str) -> int | None:
+        vals = [p[field] for p in per]
+        if all(v is None for v in vals):
+            return None
+        return int(sum(v or 0 for v in vals))
+
+    totals = {
+        "hits_13gram_content": _sum("hits_13gram_content") or 0,
+        "hits_13gram_boilerplate_only": _sum("hits_13gram_boilerplate_only") or 0,
+        "hits_exact_name": _sum("hits_exact_name") or 0,
+        "hits_exact_statement": _sum("hits_exact_statement") or 0,
+        "hits_embedding": _sum("hits_embedding"),
+        "hits_canary": _sum("hits_canary") or 0,
+    }
+    fail_reasons: list[str] = []
+    if totals["hits_13gram_content"]:
+        fail_reasons.append(f"{totals['hits_13gram_content']} train row(s) share a content 13-gram with a heldout/eval row")
+    if totals["hits_exact_name"]:
+        fail_reasons.append(f"{totals['hits_exact_name']} train row(s) share an exact declaration name with a heldout/eval row")
+    if totals["hits_exact_statement"]:
+        fail_reasons.append(f"{totals['hits_exact_statement']} train row(s) share an exact declaration head with a heldout/eval row")
+    if totals["hits_embedding"]:
+        fail_reasons.append(f"{totals['hits_embedding']} train row(s) exceed the embedding cosine threshold against a heldout/eval row")
+    if totals["hits_canary"]:
+        fail_reasons.append(f"{totals['hits_canary']} heldout canary GUID(s) appear in train text")
+
+    ngram_run = "RUN"
+    verdict = "FAIL" if fail_reasons else "PASS"
+    if verdict == "PASS":
+        rotation_verdict = "CLEAN"
+    else:
+        rotation_verdict = "CONTAMINATED"
+
+    canary_n = 0
+    canary_found = totals["hits_canary"]
+    for ho in heldouts:
+        if ho.canary_guid:
+            canary_n += 1
+        for r in ho.rows:
+            if row_canary(r):
+                canary_n += 1
+    # unique count is fine as a lower bound; expose what we checked
+    canary_status = "RUN" if canary_n or True else "SKIPPED"
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "status": status,
+        "verdict": verdict,
+        "rotation_verdict": rotation_verdict,
+        "n": NGRAM,
+        "methods": {
+            "ngram": {
+                "n": NGRAM,
+                "status": ngram_run,
+                "normalization": 'NFC, " ".join(text.split()), n=13 locked; system prompts and metadata excluded',
+                "boilerplate_rule": (
+                    f"an n-gram appearing in at least max({BOILERPLATE_DF_MIN}, "
+                    f"{BOILERPLATE_DF_FRAC}*n_rows) rows of a set is ignored; "
+                    "SFT wrappers and import/open/namespace/section/prelude headers are stripped before matching; "
+                    "n is never loosened"
+                ),
+                "wrapper_and_import_strip": True,
+            },
+            "embedding": {
+                "status": emb_status,
+                "backend": getattr(embedder, "backend", None),
+                "model": getattr(embedder, "model", None),
+                "threshold": embed_threshold if emb_status == "RUN" else embed_threshold,
+                "unavailable_reason": emb_reason if emb_status == "UNAVAILABLE" else None,
+                "remote_api": False,
+            },
+            "canary": {
+                "status": "RUN",
+                "n_canaries_checked": canary_n,
+                "n_canaries_found_in_train": canary_found,
+            },
+        },
+        "thresholds": {
+            "ngram_n": NGRAM,
+            "boilerplate_df_frac": BOILERPLATE_DF_FRAC,
+            "boilerplate_df_min": BOILERPLATE_DF_MIN,
+            "embedding_cosine": embed_threshold,
+        },
+        "train_sets": [t.to_ref() for t in trains],
+        "heldout_sets": [h.to_ref() for h in heldouts],
+        "per_heldout": per,
+        "totals": totals,
+        "fail_reasons": fail_reasons,
+        "notes": (
+            "n=13 was not loosened. SFT wrappers and import headers were stripped before matching. "
+            "Boilerplate-only 13-gram hits do not fail the gate. "
+            "Embedding similarity, when UNAVAILABLE, is skipped and does not by itself fail or pass the gate. "
+            "rotation_verdict maps PASS->CLEAN and FAIL->CONTAMINATED for "
+            "SZLHOLDINGS/szl-heldout-rotation-private rotation-schema.json."
+        ),
+    }
+
+
+def canonical_dumps(obj: dict[str, Any]) -> bytes:
+    return json.dumps(obj, sort_keys=True, indent=2, ensure_ascii=True).encode("utf-8") + b"\n"
+
+
+def write_verdict(path: Path, verdict: dict[str, Any]) -> str:
+    data = canonical_dumps(verdict)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return sha256_bytes(data)
+
+
+def load_manifest(path: Path) -> list[DataSet]:
+    obj = json.loads(path.read_text())
+    sets = obj["sets"] if isinstance(obj, dict) and "sets" in obj else obj
+    out: list[DataSet] = []
+    for s in sets:
+        p = Path(s["path"]) if s.get("path") else None
+        if p is not None and not p.is_absolute():
+            p = (path.parent / p).resolve()
+        out.append(
+            DataSet(
+                id=s.get("id") or (p.stem if p else "set"),
+                role=s["role"],
+                path=p,
+                repo=s.get("repo"),
+                revision=s.get("revision"),
+                sha256=s.get("sha256"),
+                canary_guid=s.get("canary_guid"),
+            )
+        )
+    return out
+
+
+def _set_from_path(raw: str, role: str) -> DataSet:
+    # Accept "id=path" or just a path.
+    if "=" in raw and not raw.startswith("/") and not raw.startswith("./") and not raw.startswith("../"):
+        sid, pth = raw.split("=", 1)
+    else:
+        pth = raw
+        sid = Path(pth).stem
+    p = Path(pth)
+    return DataSet(id=sid, role=role, path=p)
+
+
+def build_rotation_summary(verdict: dict[str, Any], receipt_sha256: str, verdict_path: Path | None) -> dict[str, Any]:
+    """Fields Rikuy can copy into a rotation-schema.json set entry."""
+    sets = []
+    for ho in verdict["heldout_sets"]:
+        # per-heldout: FAIL if any pair with this heldout failed content/canary/embed/name
+        pairs = [p for p in verdict["per_heldout"] if p["heldout_id"] == ho["id"]]
+        dirty = any(
+            p["hits_13gram_content"]
+            or p["hits_exact_name"]
+            or p["hits_exact_statement"]
+            or (p["hits_embedding"] or 0)
+            or p["hits_canary"]
+            for p in pairs
+        )
+        sets.append(
+            {
+                "name": ho["id"],
+                "sha256": ho.get("sha256"),
+                "n_probes": ho["n_rows"],
+                "canary_guid": ho.get("canary_guid"),
+                "decontam_verdict": "CONTAMINATED" if dirty else "CLEAN",
+                "decontam_receipt": receipt_sha256,
+            }
+        )
+    return {
+        "schema_note": "Populate sets[] on a szl.heldout.rotation/v1 document. Do not publish. Repo stays private.",
+        "rotation_repo": "SZLHOLDINGS/szl-heldout-rotation-private",
+        "rotation_revision_inspected": "a394e925511411fc06ae882113e980fdb08c746d",
+        "decontam_verdict": verdict["rotation_verdict"],
+        "decontam_receipt": receipt_sha256,
+        "contamination_verdict_path": str(verdict_path) if verdict_path else None,
+        "sets": sets,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="13-gram + local-embedding decontamination (n locked at 13).")
+    p.add_argument("--train", action="append", default=[], help="Train jsonl path, or id=path. Repeatable.")
+    p.add_argument("--heldout", action="append", default=[], help="Heldout/eval/rotation-batch jsonl path, or id=path. Repeatable.")
+    p.add_argument("--manifest", type=Path, help="pins manifest JSON with sets[].")
+    p.add_argument("--out", type=Path, required=True, help="Write contamination_verdict.json here.")
+    p.add_argument("--rotation-summary", type=Path, help="Write CLEAN/CONTAMINATED fields for a rotation cycle.")
+    p.add_argument("--embedder", default="auto", choices=["auto", "off", "ollama", "sentence-transformers"])
+    p.add_argument("--ollama-tag", default=None, help="Use this local Ollama tag only if already present. Never pull.")
+    p.add_argument("--ollama-host", default="http://127.0.0.1:11434")
+    p.add_argument("--st-model-path", default=None, help="Local sentence-transformers directory already on disk.")
+    p.add_argument("--embedding-threshold", type=float, default=DEFAULT_EMBED_THRESHOLD)
+    p.add_argument("--n", type=int, default=NGRAM, help="Must be 13. Any other value is refused.")
+    p.add_argument("--status", default="DRAFT", choices=["DRAFT", "FINAL", "EXAMPLE"])
+    args = p.parse_args(argv)
+
+    if args.n != NGRAM:
+        p.error(f"n is locked at {NGRAM}; refusing --n {args.n}. Do not loosen n.")
+
+    sets: list[DataSet] = []
+    if args.manifest:
+        sets.extend(load_manifest(args.manifest))
+    for raw in args.train:
+        sets.append(_set_from_path(raw, "train"))
+    for raw in args.heldout:
+        sets.append(_set_from_path(raw, "heldout"))
+
+    trains = [s for s in sets if s.role == "train"]
+    heldouts = [s for s in sets if s.role in {"heldout", "eval_only"}]
+    if not trains or not heldouts:
+        p.error("need at least one train set and one heldout/eval_only set (--train/--heldout or --manifest)")
+
+    embedder = discover_embedder(
+        mode=args.embedder,
+        ollama_tag=args.ollama_tag,
+        ollama_host=args.ollama_host,
+        st_model_path=args.st_model_path,
+    )
+    verdict = run_decontam(
+        trains,
+        heldouts,
+        embedder=embedder,
+        embed_threshold=args.embedding_threshold,
+        status=args.status,
+    )
+    digest = write_verdict(args.out, verdict)
+    sys.stderr.write(f"wrote {args.out} sha256={digest} verdict={verdict['verdict']} rotation_verdict={verdict['rotation_verdict']}\n")
+    if args.rotation_summary:
+        summary = build_rotation_summary(verdict, digest, args.out)
+        args.rotation_summary.write_bytes(canonical_dumps(summary))
+        sys.stderr.write(f"wrote {args.rotation_summary}\n")
+    return 0 if verdict["verdict"] == "PASS" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
