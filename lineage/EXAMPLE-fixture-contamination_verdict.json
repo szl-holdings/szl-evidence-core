@@ -1,23 +1,25 @@
 {
   "fail_reasons": [],
-  "generated_at": "2026-12-03T02:20:51Z",
+  "generated_at": "2026-12-03T19:42:12Z",
   "heldout_sets": [
     {
       "canary_guid": null,
       "id": "fixture-heldout",
       "n_rows": 1,
-      "path": "/workspace/szl-db-audit/frontier-practices-2026-11-27/tests/fixtures/clean_heldout.jsonl",
+      "path": "tests/fixtures/clean_heldout.jsonl",
       "repo": null,
       "revision": null,
       "role": "heldout",
-      "sha256": "cde67e97178743491aff92165c9897ec68a91a1ce257cbb7ebdf712eee2103e2"
+      "sha256": "cde67e97178743491aff92165c9897ec68a91a1ce257cbb7ebdf712eee2103e2",
+      "sha256_verified": true
     }
   ],
   "methods": {
     "canary": {
       "n_canaries_checked": 0,
       "n_canaries_found_in_train": 0,
-      "status": "RUN"
+      "reason": "no canary GUID was supplied for any heldout set",
+      "status": "SKIPPED"
     },
     "embedding": {
       "backend": null,
@@ -29,14 +31,16 @@
     },
     "ngram": {
       "boilerplate_rule": "an n-gram appearing in at least max(5, 0.05*n_rows) rows of a set is ignored; SFT wrappers and import/open/namespace/section/prelude headers are stripped before matching; n is never loosened",
+      "heldout_duplicate_rule": "a train row sharing >= 0.5 of a heldout row's heldout-rare 13-grams fails even when those grams are train-frequent",
       "n": 13,
       "normalization": "NFC, \" \".join(text.split()), n=13 locked; system prompts and metadata excluded",
+      "short_row_policy": "rows under 13 tokens cannot form a 13-gram; they are counted (totals.n_short_*_rows) and compared by exact whole-row match only. Substring or paraphrase overlap involving a short row is UNKNOWN (not scanned).",
       "status": "RUN",
       "wrapper_and_import_strip": true
     }
   },
   "n": 13,
-  "notes": "n=13 was not loosened. SFT wrappers and import headers were stripped before matching. Boilerplate-only 13-gram hits do not fail the gate. Embedding similarity, when UNAVAILABLE, is skipped and does not by itself fail or pass the gate. rotation_verdict maps PASS->CLEAN and FAIL->CONTAMINATED for SZLHOLDINGS/szl-heldout-rotation-private rotation-schema.json.",
+  "notes": "n=13 was not loosened. SFT wrappers and import headers were stripped before matching. Boilerplate-only 13-gram hits do not fail the gate, but a train row that duplicates a heldout row does. Short rows (< 13 tokens) get an exact whole-row match only; other overlap involving them is UNKNOWN. Embedding similarity, when UNAVAILABLE, is skipped and does not by itself fail or pass the gate. rotation_verdict maps PASS->CLEAN and FAIL->CONTAMINATED for SZLHOLDINGS/szl-heldout-rotation-private rotation-schema.json.",
   "per_heldout": [
     {
       "content_vs_boilerplate": {
@@ -50,7 +54,11 @@
       "hits_embedding": null,
       "hits_exact_name": 0,
       "hits_exact_statement": 0,
+      "hits_heldout_duplicate": 0,
+      "hits_short_exact": 0,
       "n_heldout_rows": 1,
+      "n_short_heldout_rows": 0,
+      "n_short_train_rows": 0,
       "n_train_rows": 2,
       "train_id": "fixture-train"
     }
@@ -70,18 +78,23 @@
     "hits_canary": 0,
     "hits_embedding": null,
     "hits_exact_name": 0,
-    "hits_exact_statement": 0
+    "hits_exact_statement": 0,
+    "hits_heldout_duplicate": 0,
+    "hits_short_exact": 0,
+    "n_short_heldout_rows": 0,
+    "n_short_train_rows": 0
   },
   "train_sets": [
     {
       "canary_guid": null,
       "id": "fixture-train",
       "n_rows": 2,
-      "path": "/workspace/szl-db-audit/frontier-practices-2026-11-27/tests/fixtures/clean_train.jsonl",
+      "path": "tests/fixtures/clean_train.jsonl",
       "repo": null,
       "revision": null,
       "role": "train",
-      "sha256": "dcb1c155c2da2c735391cf13045c40a8290ab5c73e037aaf852892c5af10916a"
+      "sha256": "dcb1c155c2da2c735391cf13045c40a8290ab5c73e037aaf852892c5af10916a",
+      "sha256_verified": true
     }
   ],
   "verdict": "PASS"

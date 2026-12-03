@@ -83,7 +83,7 @@
     },
     "release_gate": {
       "type": "object",
-      "required": ["status"],
+      "required": ["status", "publication_eligible"],
       "properties": {
         "status": {
           "type": "string",
@@ -95,5 +95,57 @@
     },
     "generated_at": { "type": ["string", "null"], "format": "date-time" },
     "notes": { "type": ["string", "null"] }
-  }
+  },
+  "allOf": [
+    {
+      "description": "example:true must look like an example everywhere and can never be publication eligible.",
+      "if": { "properties": { "example": { "const": true } }, "required": ["example"] },
+      "then": {
+        "properties": {
+          "release_gate": {
+            "properties": {
+              "status": { "const": "EXAMPLE" },
+              "publication_eligible": { "const": false }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "example:false cannot carry any EXAMPLE marker.",
+      "if": { "properties": { "example": { "const": false } }, "required": ["example"] },
+      "then": {
+        "properties": {
+          "contamination_verdict": { "properties": { "verdict": { "enum": ["PASS", "FAIL", "PENDING"] } } },
+          "training_receipt": { "properties": { "digest": { "not": { "const": "EXAMPLE" } } } },
+          "release_gate": { "properties": { "status": { "enum": ["HOLD", "PASS", "FAIL", "PENDING"] } } }
+        }
+      }
+    },
+    {
+      "description": "An EXAMPLE contamination verdict or training receipt is only legal in an example file.",
+      "if": {
+        "anyOf": [
+          { "properties": { "contamination_verdict": { "properties": { "verdict": { "const": "EXAMPLE" } } } } },
+          { "properties": { "training_receipt": { "properties": { "digest": { "const": "EXAMPLE" } } } } }
+        ]
+      },
+      "then": { "properties": { "example": { "const": true } } }
+    },
+    {
+      "description": "publication_eligible:true needs a real, passing, non-example lineage: example false, release gate PASS, contamination verdict PASS, and a sha256 training receipt digest.",
+      "if": {
+        "properties": { "release_gate": { "properties": { "publication_eligible": { "const": true } }, "required": ["publication_eligible"] } },
+        "required": ["release_gate"]
+      },
+      "then": {
+        "properties": {
+          "example": { "const": false },
+          "release_gate": { "properties": { "status": { "const": "PASS" } } },
+          "contamination_verdict": { "properties": { "verdict": { "const": "PASS" } } },
+          "training_receipt": { "properties": { "digest": { "pattern": "^sha256:[0-9a-f]{64}$" } } }
+        }
+      }
+    }
+  ]
 }

@@ -100,6 +100,11 @@ A deletion receipt is a small JSON object with:
 - `verification` (`stat_absent`, `list_absent`, or an equivalent check)
 - `digest` of the receipt body
 
+NOT YET IMPLEMENTED: `tools/redact.py --deletion-receipt` currently emits only `receipt_type`, `schema_version`,
+`data_class`, `items_count`, `deleted_at`, `operator`, `inventory_sha256`, `note` and `receipt_sha256`. The
+`object_digests`, `method` and `verification` fields above are policy requirements that the tool does not
+produce or check yet; until it does, a receipt from the tool does not prove verified deletion.
+
 Write the receipt only after verification shows the object is gone. Do not
 embed leftover payload in the receipt.
 

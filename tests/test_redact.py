@@ -95,6 +95,67 @@ class RedactTests(unittest.TestCase):
         blob = json.dumps(rec)
         self.assertNotIn("@", blob)  # no emails smuggled in
 
+    # ---- Kimi review (draft PR #40): quoted assignments, sk-proj keys, residual check ----
+    # All values below are dummy strings.
+    def test_quoted_assignments_are_redacted(self):
+        cases = [
+            ('api_key = "abcd1234efgh5678"', "abcd1234efgh5678"),
+            ('token: "abcd1234efgh5678"', "abcd1234efgh5678"),
+            ("password='hunter2hunter2'", "hunter2hunter2"),
+            ('password="hunter2hunter2"', "hunter2hunter2"),
+            ('{"password": "pw12345", "x": 1}', "pw12345"),
+            ("passwd=hunter2", "hunter2"),
+            ('client_secret: "zzzzzzzzzzzz"', "zzzzzzzzzzzz"),
+            ("api_key=abcd1234efgh5678", "abcd1234efgh5678"),
+        ]
+        for text, secret in cases:
+            r = redact.redact_text(text)
+            self.assertFalse(r.dropped, text)
+            self.assertIn("ASSIGNED_SECRET", r.kinds, text)
+            self.assertNotIn(secret, r.text, text)
+        # quote characters survive so the surrounding JSON still parses
+        r = redact.redact_text('{"password": "pw12345"}')
+        self.assertEqual(json.loads(r.text), {"password": "[REDACTED_ASSIGNED_SECRET]"})
+
+    def test_prose_with_token_word_is_not_eaten(self):
+        for t in ("the token: the end", "token: short", "password: abc"):
+            self.assertEqual(redact.redact_text(t).text, t)
+
+    def test_sk_proj_and_stripe_style_keys(self):
+        for key in ("sk-proj-" + "A" * 30 + "-_x", "sk-svcacct-" + "B" * 30, "sk-" + "C" * 30,
+                    "sk_live_" + "d" * 20, "rk_test_" + "e" * 20):
+            r = redact.redact_text("use " + key + " now")
+            self.assertFalse(r.dropped, key)
+            self.assertNotIn(key, r.text, key)
+            self.assertTrue({"OPENAI_KEY", "STRIPE_KEY"} & set(r.kinds), key)
+
+    def test_redaction_is_idempotent_and_never_drops_its_own_placeholder(self):
+        once = redact.redact_text('api_key="abcd1234efgh5678" password=hunter2hunter2')
+        twice = redact.redact_text(once.text)
+        self.assertFalse(twice.dropped)
+        self.assertEqual(once.text, twice.text)
+
+    def test_residual_high_risk_check_covers_every_high_risk_rule(self):
+        self.assertEqual({k for k, _ in redact._HIGH_RISK_PATTERNS}, redact.HIGH_RISK)
+        # Force a rule bug: a pattern whose replacement re-forms a secret. The sample is dropped.
+        import re
+        original = redact.RULES[:]
+        try:
+            redact.RULES[:] = [("OPENAI_KEY", re.compile(r"\bsk-X"))] + [r for r in original if r[0] != "OPENAI_KEY"]
+            # the broken rule leaves the tail of the key, so the real pattern still sees a key
+            r = redact.redact_text("sk-" + "Y" * 30)
+            self.assertTrue(r.dropped)
+            self.assertTrue(r.reason.startswith("residual_high_risk:"))
+        finally:
+            redact.RULES[:] = original
+
+    def test_json_token_and_password_keys_wiped(self):
+        red, _, dropped, _ = redact.redact_obj({"token": "t", "pwd": "p", "client_secret": "s", "ok": 1})
+        self.assertFalse(dropped)
+        self.assertEqual({k: red[k] for k in ("token", "pwd", "client_secret")},
+                         {k: "[REDACTED_FIELD]" for k in ("token", "pwd", "client_secret")})
+
+
     def test_cli_text(self):
         rc = redact.main(["--text", "mail me at ada@example.com"])
         self.assertEqual(rc, 0)

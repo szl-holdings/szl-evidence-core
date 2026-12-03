@@ -30,11 +30,12 @@ import re
 import subprocess
 import sys
 import unicodedata
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Protocol
 from urllib.error import URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -43,6 +44,11 @@ NGRAM = 13
 BOILERPLATE_DF_FRAC = 0.05
 BOILERPLATE_DF_MIN = 5
 DEFAULT_EMBED_THRESHOLD = 0.85
+# A train row that shares at least this fraction of a heldout row's heldout-rare 13-grams is a
+# duplicate of that heldout item, even if the shared grams are frequent in train (a heldout
+# item copied many times into train must not be excused as "boilerplate"). Additive check: n=13
+# and the DF boilerplate rule are unchanged.
+ROW_DUP_FRAC = 0.5
 
 # Shared SFT wrapper used by the CPU-regen proof-pair format. Must not
 # count as contamination between train and holdout. (From run_gate.py.)
@@ -373,10 +379,24 @@ class CallableEmbedder:
         return self._fn(texts)
 
 
+LOCAL_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _require_local_host(host: str) -> None:
+    """Exact-hostname check (a prefix match would accept http://localhost.evil.example)."""
+    try:
+        parts = urlsplit(host)
+        hostname = parts.hostname
+        parts.port  # noqa: B018  (raises ValueError on a malformed port)
+    except ValueError:
+        raise ValueError(f"refusing non-local Ollama host: {host}") from None
+    if parts.scheme != "http" or hostname not in LOCAL_HOSTNAMES or parts.username or parts.password:
+        raise ValueError(f"refusing non-local Ollama host: {host}")
+
+
 def _ollama_tags(host: str = "http://127.0.0.1:11434") -> list[str]:
     # Local daemon only. No pull, no remote host by default.
-    if not host.startswith("http://127.0.0.1") and not host.startswith("http://localhost"):
-        raise ValueError(f"refusing non-local Ollama host: {host}")
+    _require_local_host(host)
     try:
         req = Request(host.rstrip("/") + "/api/tags", method="GET")
         with urlopen(req, timeout=2) as resp:
@@ -427,8 +447,7 @@ def _pick_ollama_tag(tags: list[str], requested: str | None) -> str | None:
 
 class OllamaEmbedder:
     def __init__(self, tag: str, host: str = "http://127.0.0.1:11434") -> None:
-        if not host.startswith("http://127.0.0.1") and not host.startswith("http://localhost"):
-            raise ValueError(f"refusing non-local Ollama host: {host}")
+        _require_local_host(host)
         self.backend = "ollama"
         self.model = tag
         self.host = host
@@ -516,7 +535,6 @@ def discover_embedder(
             )
         return UnavailableEmbedder(
             "no local embedder: sentence-transformers not configured and no local Ollama embedding tag"
-            + ("" if tags or not tags else "")
         )
     return UnavailableEmbedder(f"unknown embedder mode {mode!r}")
 
@@ -567,16 +585,29 @@ class DataSet:
         self.path = path
         self.repo = repo
         self.revision = revision
-        self.sha256 = sha256
         self.canary_guid = canary_guid
+        # A supplied digest is a claim, not a fact: when the file is read it is verified, and a
+        # mismatch refuses the run (the recorded digest must be the digest of the scanned bytes).
+        claimed = None
+        if sha256 is not None:
+            claimed = str(sha256).strip().lower()
+            if claimed.startswith("sha256:"):
+                claimed = claimed[len("sha256:"):]
+        self.sha256 = claimed
+        self.sha256_verified = False
         if rows is not None:
             self.rows = rows
         elif path is None:
             raise ValueError(f"set {id} has no path and no rows")
         else:
+            actual = sha256_file(path)
+            if claimed is not None and claimed != actual:
+                raise ValueError(
+                    f"set {id}: sha256 mismatch for {path}: manifest claims {claimed}, file is {actual}"
+                )
             self.rows = load_jsonl(path)
-            if self.sha256 is None and path.exists():
-                self.sha256 = sha256_file(path)
+            self.sha256 = actual
+            self.sha256_verified = True
 
     def to_ref(self) -> dict[str, Any]:
         return {
@@ -585,6 +616,7 @@ class DataSet:
             "repo": self.repo,
             "revision": self.revision,
             "sha256": self.sha256,
+            "sha256_verified": self.sha256_verified,
             "role": self.role,
             "n_rows": len(self.rows),
             "canary_guid": self.canary_guid,
@@ -599,15 +631,24 @@ def _index_set(ds: DataSet, *, strip: bool) -> dict[str, Any]:
     texts: list[str] = []
     ids: list[str] = []
     canaries: list[str] = []
+    row_grams: list[set[tuple[str, ...]]] = []
+    short_texts: dict[str, list[str]] = defaultdict(list)
     n_short = 0
     for i, r in enumerate(ds.rows):
         rid = row_id(r, ds.id, i)
         ids.append(rid)
         text = extract_ngram_text(r, strip=strip)
         texts.append(text)
-        grams = ngrams(tokens(text))
+        toks = tokens(text)
+        grams = ngrams(toks)
+        row_grams.append(grams)
         if not grams:
+            # Fewer than 13 tokens: no 13-gram can exist, so the row is invisible to the n-gram
+            # method. Count it (reported in the verdict) and keep its normalised text for an
+            # exact whole-row match.
             n_short += 1
+            if toks:
+                short_texts[" ".join(toks).casefold()].append(rid)
         for g in grams:
             ng_index[g].append(rid)
             df[g] += 1
@@ -627,6 +668,8 @@ def _index_set(ds: DataSet, *, strip: bool) -> dict[str, Any]:
         "names": names,
         "stmts": stmts,
         "canaries": canaries,
+        "row_grams": row_grams,
+        "short_texts": short_texts,
         "n_short": n_short,
         "df_threshold": df_threshold(len(ds.rows)),
     }
@@ -651,6 +694,19 @@ def _compare_pair(
     boiler_rows: set[str] = set()
     name_rows: set[str] = set()
     stmt_rows: set[str] = set()
+    dup_rows: set[str] = set()
+    short_rows: set[str] = set()
+
+    # Heldout-rare, non-import 13-grams per heldout row, and which heldout rows own each gram.
+    # Frequent heldout grams (>= eval_thr rows) are template text and are left out of the
+    # duplicate test so shared wrappers cannot trip it.
+    ev_rare_rows: list[set[tuple[str, ...]]] = []
+    gram_to_ev_rows: dict[tuple[str, ...], list[int]] = defaultdict(list)
+    for j, grams in enumerate(ev["row_grams"]):
+        rare = {g for g in grams if ev["df"].get(g, 0) < eval_thr and not gram_is_importish(g)}
+        ev_rare_rows.append(rare)
+        for g in rare:
+            gram_to_ev_rows[g].append(j)
 
     # Per train row, official 13-gram (stripped, DF-filtered, not importish).
     train_grams_by_row: list[set[tuple[str, ...]]] = []
@@ -690,12 +746,38 @@ def _compare_pair(
                 if ev_raw_index.get(g):
                     if tr_raw_df[g] >= raw_thr_t or ev_raw_df.get(g, 0) >= raw_thr_e or gram_is_importish(g):
                         boiler_hit = True
+                    elif g in train_grams_by_row[i]:
+                        # Raw content overlap that is NOT frequent, NOT import-like and still
+                        # present after stripping on the train side: this is content, not
+                        # boilerplate, so it must not be excused.
+                        official_hit = True
+                        break
                     else:
-                        # raw content overlap that strip removed? still treat as
-                        # boilerplate if the gram itself is wrapper-like, else
-                        # it should already have been in the stripped set.
+                        # Overlap that exists only before stripping: wrapper/header text.
                         boiler_hit = True
-        if official_hit:
+        # Heldout duplicate: the train row reproduces >= ROW_DUP_FRAC of a heldout row's rare
+        # 13-grams. Train-side DF does not excuse this (an item copied 5+ times into train has
+        # train DF >= the boilerplate threshold but is still the heldout item).
+        dup_hit = False
+        if not official_hit:
+            shared: Counter = Counter()
+            for g in train_grams_by_row[i]:
+                for j in gram_to_ev_rows.get(g, ()):
+                    shared[j] += 1
+            for j, k in shared.items():
+                if ev_rare_rows[j] and k / len(ev_rare_rows[j]) >= ROW_DUP_FRAC:
+                    dup_hit = True
+                    break
+        if dup_hit:
+            dup_rows.add(rid)
+        # Short rows (< 13 tokens) cannot form a 13-gram; compare the whole normalised row.
+        short_hit = False
+        if not train_grams_by_row[i]:
+            ttoks = tokens(extract_ngram_text(r, strip=True))
+            if ttoks and " ".join(ttoks).casefold() in ev["short_texts"]:
+                short_hit = True
+                short_rows.add(rid)
+        if official_hit or dup_hit or short_hit:
             content_rows.add(rid)
         elif boiler_hit:
             boiler_rows.add(rid)
@@ -746,9 +828,12 @@ def _compare_pair(
         "train_id": train.id,
         "n_train_rows": len(train.rows),
         "n_heldout_rows": len(heldout.rows),
-        "hits_13gram_content": len(content_rows - {x for x in content_rows if str(x).startswith("canary:")} - name_rows - stmt_rows)
-        if False
-        else len({rid for rid in content_rows if not str(rid).startswith("canary:")} - (set() if True else set())),
+        "n_short_train_rows": tr["n_short"],
+        "n_short_heldout_rows": ev["n_short"],
+        # recomputed by _fix_content_count (13-gram only); this is the placeholder before that call
+        "hits_13gram_content": 0,
+        "hits_heldout_duplicate": len(dup_rows),
+        "hits_short_exact": len(short_rows),
         "hits_13gram_boilerplate_only": len(boiler_only),
         "hits_exact_name": len(name_rows),
         "hits_exact_statement": len(stmt_rows),
@@ -827,15 +912,23 @@ def run_decontam(
 
     totals = {
         "hits_13gram_content": _sum("hits_13gram_content") or 0,
+        "hits_heldout_duplicate": _sum("hits_heldout_duplicate") or 0,
+        "hits_short_exact": _sum("hits_short_exact") or 0,
         "hits_13gram_boilerplate_only": _sum("hits_13gram_boilerplate_only") or 0,
         "hits_exact_name": _sum("hits_exact_name") or 0,
         "hits_exact_statement": _sum("hits_exact_statement") or 0,
         "hits_embedding": _sum("hits_embedding"),
         "hits_canary": _sum("hits_canary") or 0,
+        "n_short_train_rows": _sum("n_short_train_rows") or 0,
+        "n_short_heldout_rows": _sum("n_short_heldout_rows") or 0,
     }
     fail_reasons: list[str] = []
     if totals["hits_13gram_content"]:
         fail_reasons.append(f"{totals['hits_13gram_content']} train row(s) share a content 13-gram with a heldout/eval row")
+    if totals["hits_heldout_duplicate"]:
+        fail_reasons.append(f"{totals['hits_heldout_duplicate']} train row(s) duplicate a heldout/eval row (>= {ROW_DUP_FRAC:g} of its rare 13-grams), even though the grams are frequent in train")
+    if totals["hits_short_exact"]:
+        fail_reasons.append(f"{totals['hits_short_exact']} short (< {NGRAM} token) train row(s) exactly match a short heldout/eval row")
     if totals["hits_exact_name"]:
         fail_reasons.append(f"{totals['hits_exact_name']} train row(s) share an exact declaration name with a heldout/eval row")
     if totals["hits_exact_statement"]:
@@ -861,7 +954,7 @@ def run_decontam(
             if row_canary(r):
                 canary_n += 1
     # unique count is fine as a lower bound; expose what we checked
-    canary_status = "RUN" if canary_n or True else "SKIPPED"
+    canary_status = "RUN" if canary_n else "SKIPPED"
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -882,17 +975,27 @@ def run_decontam(
                     "n is never loosened"
                 ),
                 "wrapper_and_import_strip": True,
+                "short_row_policy": (
+                    f"rows under {NGRAM} tokens cannot form a 13-gram; they are counted "
+                    "(totals.n_short_*_rows) and compared by exact whole-row match only. Substring or "
+                    "paraphrase overlap involving a short row is UNKNOWN (not scanned)."
+                ),
+                "heldout_duplicate_rule": (
+                    f"a train row sharing >= {ROW_DUP_FRAC:g} of a heldout row's heldout-rare 13-grams "
+                    "fails even when those grams are train-frequent"
+                ),
             },
             "embedding": {
                 "status": emb_status,
                 "backend": getattr(embedder, "backend", None),
                 "model": getattr(embedder, "model", None),
-                "threshold": embed_threshold if emb_status == "RUN" else embed_threshold,
+                "threshold": embed_threshold,
                 "unavailable_reason": emb_reason if emb_status == "UNAVAILABLE" else None,
                 "remote_api": False,
             },
             "canary": {
-                "status": "RUN",
+                "status": canary_status,
+                "reason": None if canary_n else "no canary GUID was supplied for any heldout set",
                 "n_canaries_checked": canary_n,
                 "n_canaries_found_in_train": canary_found,
             },
@@ -910,7 +1013,8 @@ def run_decontam(
         "fail_reasons": fail_reasons,
         "notes": (
             "n=13 was not loosened. SFT wrappers and import headers were stripped before matching. "
-            "Boilerplate-only 13-gram hits do not fail the gate. "
+            "Boilerplate-only 13-gram hits do not fail the gate, but a train row that duplicates a heldout row does. "
+            "Short rows (< 13 tokens) get an exact whole-row match only; other overlap involving them is UNKNOWN. "
             "Embedding similarity, when UNAVAILABLE, is skipped and does not by itself fail or pass the gate. "
             "rotation_verdict maps PASS->CLEAN and FAIL->CONTAMINATED for "
             "SZLHOLDINGS/szl-heldout-rotation-private rotation-schema.json."
@@ -962,7 +1066,8 @@ def _set_from_path(raw: str, role: str) -> DataSet:
     return DataSet(id=sid, role=role, path=p)
 
 
-def build_rotation_summary(verdict: dict[str, Any], receipt_sha256: str, verdict_path: Path | None) -> dict[str, Any]:
+def build_rotation_summary(verdict: dict[str, Any], receipt_sha256: str, verdict_path: Path | None,
+                           rotation_revision_inspected: str | None = None) -> dict[str, Any]:
     """Fields Rikuy can copy into a rotation-schema.json set entry."""
     sets = []
     for ho in verdict["heldout_sets"]:
@@ -970,6 +1075,8 @@ def build_rotation_summary(verdict: dict[str, Any], receipt_sha256: str, verdict
         pairs = [p for p in verdict["per_heldout"] if p["heldout_id"] == ho["id"]]
         dirty = any(
             p["hits_13gram_content"]
+            or p["hits_heldout_duplicate"]
+            or p["hits_short_exact"]
             or p["hits_exact_name"]
             or p["hits_exact_statement"]
             or (p["hits_embedding"] or 0)
@@ -989,7 +1096,8 @@ def build_rotation_summary(verdict: dict[str, Any], receipt_sha256: str, verdict
     return {
         "schema_note": "Populate sets[] on a szl.heldout.rotation/v1 document. Do not publish. Repo stays private.",
         "rotation_repo": "SZLHOLDINGS/szl-heldout-rotation-private",
-        "rotation_revision_inspected": "a394e925511411fc06ae882113e980fdb08c746d",
+        # Only what the caller says was inspected; never a baked-in revision.
+        "rotation_revision_inspected": rotation_revision_inspected or "UNKNOWN",
         "decontam_verdict": verdict["rotation_verdict"],
         "decontam_receipt": receipt_sha256,
         "contamination_verdict_path": str(verdict_path) if verdict_path else None,
@@ -1011,18 +1119,24 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--embedding-threshold", type=float, default=DEFAULT_EMBED_THRESHOLD)
     p.add_argument("--n", type=int, default=NGRAM, help="Must be 13. Any other value is refused.")
     p.add_argument("--status", default="DRAFT", choices=["DRAFT", "FINAL", "EXAMPLE"])
+    p.add_argument("--rotation-revision-inspected", default=None,
+                   help="Revision of the rotation repo that was actually inspected; recorded as UNKNOWN if omitted.")
     args = p.parse_args(argv)
 
     if args.n != NGRAM:
         p.error(f"n is locked at {NGRAM}; refusing --n {args.n}. Do not loosen n.")
 
     sets: list[DataSet] = []
-    if args.manifest:
-        sets.extend(load_manifest(args.manifest))
-    for raw in args.train:
-        sets.append(_set_from_path(raw, "train"))
-    for raw in args.heldout:
-        sets.append(_set_from_path(raw, "heldout"))
+    try:
+        if args.manifest:
+            sets.extend(load_manifest(args.manifest))
+        for raw in args.train:
+            sets.append(_set_from_path(raw, "train"))
+        for raw in args.heldout:
+            sets.append(_set_from_path(raw, "heldout"))
+    except ValueError as exc:  # includes a manifest sha256 that does not match the file
+        sys.stderr.write(f"decontam: refusing to run: {exc}\n")
+        return 2
 
     trains = [s for s in sets if s.role == "train"]
     heldouts = [s for s in sets if s.role in {"heldout", "eval_only"}]
@@ -1045,7 +1159,7 @@ def main(argv: list[str] | None = None) -> int:
     digest = write_verdict(args.out, verdict)
     sys.stderr.write(f"wrote {args.out} sha256={digest} verdict={verdict['verdict']} rotation_verdict={verdict['rotation_verdict']}\n")
     if args.rotation_summary:
-        summary = build_rotation_summary(verdict, digest, args.out)
+        summary = build_rotation_summary(verdict, digest, args.out, args.rotation_revision_inspected)
         args.rotation_summary.write_bytes(canonical_dumps(summary))
         sys.stderr.write(f"wrote {args.rotation_summary}\n")
     return 0 if verdict["verdict"] == "PASS" else 1
