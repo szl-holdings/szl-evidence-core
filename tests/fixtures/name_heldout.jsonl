@@ -1,0 +1,1 @@
+{"id": "hold-name-1", "header": "theorem sharedRiverCardLemma (n : Nat) : n + n = 2 * n := by sorry", "block_text": "theorem sharedRiverCardLemma (n : Nat) : n + n = 2 * n := by sorry", "name": "sharedRiverCardLemma"}
