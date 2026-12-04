@@ -1,0 +1,59 @@
+{
+  "schema": "szl.lineage/v1",
+  "schema_version": "1",
+  "example": true,
+  "model_name": "EXAMPLE-fixture-lineage",
+  "model_registry_ref": null,
+  "generated_at": "2026-12-03T02:20:51Z",
+  "base_model": {
+    "repo": "Qwen/Qwen3.5-0.8B",
+    "revision": "EXAMPLE-not-a-pinned-revision",
+    "sha256": null,
+    "license": "See the upstream model card. This EXAMPLE does not pin a real base revision."
+  },
+  "datasets": [
+    {
+      "id": "fixture-train",
+      "repo": "local/tests/fixtures/clean_train.jsonl",
+      "revision": "EXAMPLE-local-fixture",
+      "sha256": "dcb1c155c2da2c735391cf13045c40a8290ab5c73e037aaf852892c5af10916a",
+      "role": "train",
+      "rights_status": "EXAMPLE",
+      "license": "Apache-2.0 (synthetic fixture, not a Hub dataset)",
+      "rights_ref": "tests/fixtures/clean_train.jsonl"
+    },
+    {
+      "id": "fixture-heldout",
+      "repo": "local/tests/fixtures/clean_heldout.jsonl",
+      "revision": "EXAMPLE-local-fixture",
+      "sha256": "cde67e97178743491aff92165c9897ec68a91a1ce257cbb7ebdf712eee2103e2",
+      "role": "heldout",
+      "rights_status": "EXAMPLE",
+      "license": "Apache-2.0 (synthetic fixture, not a Hub dataset)",
+      "rights_ref": "tests/fixtures/clean_heldout.jsonl"
+    }
+  ],
+  "contamination_verdict": {
+    "path": "tests/fixtures produced contamination_verdict EXAMPLE; see digest",
+    "digest": "sha256:18ed66c4e1682056112c18fb60fb30b41a57d9deebb74ef117a61e4e5551d370",
+    "verdict": "EXAMPLE",
+    "n": 13,
+    "embedding_status": "UNAVAILABLE"
+  },
+  "training_receipt": {
+    "path": null,
+    "digest": "EXAMPLE",
+    "run_id": "EXAMPLE-not-a-training-run"
+  },
+  "license_rights_refs": [
+    "docs/RETENTION.md",
+    "schemas/contamination_verdict.schema.json",
+    "This EXAMPLE is built from local synthetic fixtures after the Nov 27 box reset. It is not a Chaski or other production lineage."
+  ],
+  "release_gate": {
+    "status": "EXAMPLE",
+    "publication_eligible": false,
+    "notes": "EXAMPLE only. Do not sign, publish, or treat as a release lineage. Base revision is intentionally unpinned."
+  },
+  "notes": "Built from tests/fixtures/clean_train.jsonl and clean_heldout.jsonl. The paired 13-gram verdict was PASS / CLEAN with embeddings UNAVAILABLE. Marked EXAMPLE throughout."
+}
