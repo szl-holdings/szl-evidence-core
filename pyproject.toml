@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "szl-evidence-core"
-version = "0.2.1"
+version = "0.2.2"
 description = "Canonical JSON, algorithm-declared digests, hash-chained receipt ledgers and the szl.lambda/v1 reference: the primitives under every SZL receipt, extracted once."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -20,6 +20,8 @@ classifiers = [
 [project.urls]
 Source = "https://github.com/szl-holdings/szl-evidence-core"
 Contract = "https://github.com/szl-holdings/szl-lambda-gate"
+Hugging Face = "https://huggingface.co/SZLHOLDINGS"
+
 
 [project.scripts]
 szl-evidence-core = "szl_evidence_core.__main__:main"
