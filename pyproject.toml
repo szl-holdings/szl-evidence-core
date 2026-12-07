@@ -20,7 +20,7 @@ classifiers = [
 [project.urls]
 Source = "https://github.com/szl-holdings/szl-evidence-core"
 Contract = "https://github.com/szl-holdings/szl-lambda-gate"
-Hugging Face = "https://huggingface.co/SZLHOLDINGS"
+"Hugging Face" = "https://huggingface.co/SZLHOLDINGS"
 
 
 [project.scripts]
