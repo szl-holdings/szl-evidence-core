@@ -31,7 +31,7 @@ class RedactTests(unittest.TestCase):
         self.assertNotIn("2001:db8:85a3::8a2e:370:7334", r.text)
 
     def test_keys_and_pem(self):
-        pem = "TEST-KEY-FIXTURE-NOT-REAL"
+        pem = "-----BEGIN RSA PRIVATE KEY-----\nNOT-A-REAL-PEM-KEY\n-----END RSA PRIVATE KEY-----"
         text = (
             pem
             + " AKIAIOSFODNN7EXAMPLE"
@@ -47,8 +47,16 @@ class RedactTests(unittest.TestCase):
             self.assertIn(kind, r.kinds, kind)
         self.assertNotIn("AKIAIOSFODNN7EXAMPLE", r.text)
         self.assertNotIn("BEGIN RSA PRIVATE KEY", r.text)
+        self.assertIn("[REDACTED_PEM_KEY]", r.text)
+        self.assertNotIn("NOT-A-REAL-PEM-KEY", r.text)
         self.assertNotIn("ghp_" + ("a" * 36), r.text)
         self.assertNotIn("hf_" + ("c" * 22), r.text)
+
+    def test_plain_test_marker_does_not_masquerade_as_pem(self):
+        r = redact.redact_text("TEST-KEY-FIXTURE-NOT-REAL")
+        self.assertFalse(r.dropped)
+        self.assertNotIn("PEM_KEY", r.kinds)
+        self.assertEqual(r.text, "TEST-KEY-FIXTURE-NOT-REAL")
 
     def test_assigned_secret(self):
         r = redact.redact_text("config api_key=supersecretvalue999")
