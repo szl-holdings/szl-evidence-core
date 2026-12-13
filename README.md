@@ -66,6 +66,16 @@ historical consumer revision.
 
 Estate on Hugging Face: models, datasets and Spaces are published under the [SZLHOLDINGS](https://huggingface.co/SZLHOLDINGS) org.
 
+## Scope and data boundary
+
+szl-evidence-core provides integrity primitives for SZL receipts. It uses the standard library only, with no network, no signing, and no claim beyond integrity. Whether the repository is non-clinical or synthetic-only, and whether it accepts patient data or PHI, is UNKNOWN.
+
+## What this is NOT
+
+- It provides no network access or signing and makes no claim beyond integrity.
+- Merkle proof checks do not prove the identity or truthfulness of a party supplying a valid root.
+- Compatibility checks compare fetched source, not an immutable historical consumer revision.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
