@@ -2,6 +2,7 @@
 """Validate EXAMPLE lineage and a live verdict against the JSON Schemas."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import unittest
@@ -28,6 +29,12 @@ class SchemaTests(unittest.TestCase):
         self.assertFalse(example["release_gate"]["publication_eligible"])
         jsonschema.validate(example, schema)
 
+    def test_example_dataset_pins_match_fixture_bytes(self):
+        for dataset in self._lineage()["datasets"]:
+            with self.subTest(dataset=dataset["id"]):
+                path = ROOT / "tests" / "fixtures" / Path(dataset["repo"]).name
+                self.assertEqual(dataset["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+
     def test_live_verdict_matches_schema(self):
         if jsonschema is None:
             self.skipTest("jsonschema not installed")
@@ -37,6 +44,14 @@ class SchemaTests(unittest.TestCase):
         held = decontam.DataSet(id="clean_heldout", role="heldout", path=fx / "clean_heldout.jsonl")
         v = decontam.run_decontam([train], [held], embedder=decontam.discover_embedder(mode="off"))
         jsonschema.validate(v, schema)
+        ref = v["train_sets"][0]
+        self.assertTrue(ref["sha256_verified"])
+        for bad in (None, "short", "a" * 64 + "\n"):
+            with self.subTest(sha256=bad), self.assertRaises(jsonschema.ValidationError):
+                jsonschema.validate({**v, "train_sets": [{**ref, "sha256": bad}]}, schema)
+        del ref["sha256"]
+        with self.assertRaises(jsonschema.ValidationError):
+            jsonschema.validate(v, schema)
 
     # ---- Kimi review (draft PR #40): cross-field constraints ------------------------------
 
@@ -47,6 +62,8 @@ class SchemaTests(unittest.TestCase):
         """A passing, non-example lineage (dummy digests)."""
         d = self._lineage()
         d["example"] = False
+        for dataset in d["datasets"]:
+            del dataset["rights_status"]  # EXAMPLE marker on the checked-in fixtures
         d["contamination_verdict"]["verdict"] = "PASS"
         d["training_receipt"]["digest"] = "sha256:" + "a" * 64
         d["release_gate"] = {"status": "PASS", "publication_eligible": True}
@@ -60,6 +77,41 @@ class SchemaTests(unittest.TestCase):
     def _valid(self, doc):
         schema = json.loads((ROOT / "schemas" / "lineage.schema.json").read_text())
         jsonschema.validate(doc, schema)
+
+    @unittest.skipIf(jsonschema is None, "jsonschema not installed")
+    def test_lineage_dataset_and_rights_inputs(self):
+        for key, value in (("datasets", []), ("license_rights_refs", []),
+                           ("license_rights_refs", ["NOTICE", " \t"])):
+            with self.subTest(key=key, value=value):
+                self._invalid({**self._real(), key: value})
+        for key, value in (
+            ("id", ""), ("repo", " "), ("revision", "\n"), ("role", "unknown"),
+            ("sha256", None), ("sha256", "a" * 63), ("sha256", "g" * 64),
+            ("sha256", "a" * 64 + "\n"), ("sha256", "sha256:" + "a" * 64),
+            ("rights_ref", None), ("rights_ref", " "), ("rights_status", "EXAMPLE"),
+            ("license", "\t"),
+        ):
+            with self.subTest(key=key, value=value):
+                d = self._real()
+                d["datasets"][-1][key] = value
+                self._invalid(d)
+
+        d = self._real()
+        del d["datasets"][0]["rights_ref"]
+        self._invalid(d)
+        d["release_gate"] = {"status": "HOLD", "publication_eligible": False}
+        self._valid(d)
+
+    @unittest.skipIf(jsonschema is None, "jsonschema not installed")
+    def test_lineage_sha256_must_match_the_entire_field(self):
+        d = self._real()
+        d["base_model"]["sha256"] = "a" * 64
+        self._valid(d)
+        for section, field in (("base_model", "sha256"), ("training_receipt", "digest"),
+                               ("contamination_verdict", "digest")):
+            with self.subTest(section=section):
+                bad = {**d[section], field: d[section][field] + "\n"}
+                self._invalid({**d, section: bad})
 
     def test_lineage_cross_field_constraints(self):
         if jsonschema is None:
@@ -121,7 +173,6 @@ class SchemaTests(unittest.TestCase):
                 jsonschema.validate(bad, schema)
 
     def test_checked_in_example_verdict_digest_matches_lineage_reference(self):
-        import hashlib
         raw = (ROOT / "lineage" / "EXAMPLE-fixture-contamination_verdict.json").read_bytes()
         self.assertEqual(self._lineage()["contamination_verdict"]["digest"], "sha256:" + hashlib.sha256(raw).hexdigest())
         self.assertNotIn("/workspace/", raw.decode())

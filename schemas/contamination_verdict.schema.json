@@ -382,13 +382,22 @@
   "$defs": {
     "dataset_ref": {
       "type": "object",
+      "if": {
+        "required": ["sha256_verified"],
+        "properties": { "sha256_verified": { "const": true } }
+      },
+      "then": {
+        "required": ["sha256"],
+        "properties": { "sha256": { "type": "string" } }
+      },
       "required": [
         "id",
         "role"
       ],
       "properties": {
         "id": {
-          "type": "string"
+          "type": "string",
+          "pattern": "\\S"
         },
         "path": {
           "type": [
@@ -409,6 +418,8 @@
           ]
         },
         "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "maxLength": 64,
           "type": [
             "string",
             "null"

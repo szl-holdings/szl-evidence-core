@@ -18,8 +18,10 @@ Usage (Rikuy rotation batch vs pinned trains):
       --heldout new_cycle_probes.jsonl --manifest pins.json --out verdict.json \\
       --rotation-summary rotation_decontam.json
 
-A pins manifest is a JSON object with a "sets" array. Each set may have
-id, role (train|heldout|eval_only), repo, revision, sha256, path, canary_guid.
+A pins manifest is an array, {"sets": [...]}, or grouped train_sets and
+heldouts (alias heldout_sets). Each entry needs a path and a role
+(train|heldout|eval_only, inferred for grouped entries). Optional fields
+are id, repo, revision, sha256 and canary_guid.
 """
 from __future__ import annotations
 
@@ -113,10 +115,14 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def load_jsonl(path: Path) -> list[dict]:
+def _read_dataset(path: Path) -> tuple[list[dict], str]:
+    # Hash the exact bytes parsed, including blank lines and original line endings.
+    digest = hashlib.sha256()
     rows: list[dict] = []
-    with path.open() as f:
-        for i, line in enumerate(f):
+    with path.open("rb") as f:
+        for i, raw in enumerate(f):
+            digest.update(raw)
+            line = raw.decode("utf-8")
             if not line.strip():
                 continue
             obj = json.loads(line)
@@ -125,7 +131,11 @@ def load_jsonl(path: Path) -> list[dict]:
             obj["_src_line"] = i
             obj["_src_file"] = str(path)
             rows.append(obj)
-    return rows
+    return rows, digest.hexdigest()
+
+
+def load_jsonl(path: Path) -> list[dict]:
+    return _read_dataset(path)[0]
 
 
 def ws_norm(s: str) -> str:
@@ -578,7 +588,12 @@ class DataSet:
         canary_guid: str | None = None,
         rows: list[dict] | None = None,
     ) -> None:
-        if role not in {"train", "heldout", "eval_only"}:
+        if not isinstance(id, str) or not id.strip():
+            raise ValueError("dataset id must be a nonblank string")
+        for field, value in (("repo", repo), ("revision", revision), ("canary_guid", canary_guid)):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"set {id}: {field} must be a nonblank string")
+        if role not in ("train", "heldout", "eval_only"):
             raise ValueError(f"invalid role {role!r}")
         self.id = id
         self.role = role
@@ -586,28 +601,31 @@ class DataSet:
         self.repo = repo
         self.revision = revision
         self.canary_guid = canary_guid
-        # A supplied digest is a claim, not a fact: when the file is read it is verified, and a
-        # mismatch refuses the run (the recorded digest must be the digest of the scanned bytes).
         claimed = None
         if sha256 is not None:
-            claimed = str(sha256).strip().lower()
-            if claimed.startswith("sha256:"):
-                claimed = claimed[len("sha256:"):]
+            if not isinstance(sha256, str) or not re.fullmatch(
+                r"(?:sha256:)?[0-9a-f]{64}", sha256, re.I | re.ASCII
+            ):
+                raise ValueError(f"set {id}: invalid sha256")
+            claimed = sha256.lower().removeprefix("sha256:")
         self.sha256 = claimed
         self.sha256_verified = False
         if rows is not None:
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise ValueError(f"set {id}: rows must be a list of objects")
             self.rows = rows
         elif path is None:
             raise ValueError(f"set {id} has no path and no rows")
         else:
-            actual = sha256_file(path)
+            self.rows, actual = _read_dataset(path)
             if claimed is not None and claimed != actual:
                 raise ValueError(
                     f"set {id}: sha256 mismatch for {path}: manifest claims {claimed}, file is {actual}"
                 )
-            self.rows = load_jsonl(path)
             self.sha256 = actual
             self.sha256_verified = True
+        if not self.rows:
+            raise ValueError(f"set {id}: empty dataset")
 
     def to_ref(self) -> dict[str, Any]:
         return {
@@ -1035,23 +1053,44 @@ def write_verdict(path: Path, verdict: dict[str, Any]) -> str:
 
 def load_manifest(path: Path) -> list[DataSet]:
     obj = json.loads(path.read_text())
-    sets = obj["sets"] if isinstance(obj, dict) and "sets" in obj else obj
+    if isinstance(obj, list):
+        obj = {"sets": obj}
+    if not isinstance(obj, dict):
+        raise ValueError("manifest must be an array or object")
+    groups = {"sets": None, "train_sets": "train", "heldouts": "heldout", "heldout_sets": "heldout"}
+    keys = obj.keys() & groups.keys()
+    if not keys or ("sets" in keys and len(keys) > 1) or {"heldouts", "heldout_sets"} <= keys:
+        raise ValueError("expected sets or unambiguous train_sets/heldouts arrays")
+
     out: list[DataSet] = []
-    for s in sets:
-        p = Path(s["path"]) if s.get("path") else None
-        if p is not None and not p.is_absolute():
-            p = (path.parent / p).resolve()
-        out.append(
-            DataSet(
-                id=s.get("id") or (p.stem if p else "set"),
-                role=s["role"],
+    for key, default_role in groups.items():
+        entries = obj.get(key, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"{key} must be an array")
+        for s in entries:
+            if not isinstance(s, dict) or not isinstance(s.get("path"), str) or not s["path"].strip():
+                raise ValueError(f"{key} entries must be objects with a nonblank path")
+            role = s.get("role", default_role)
+            if default_role == "train" and role != "train":
+                raise ValueError(f"role conflicts with {key}")
+            if default_role == "heldout" and role not in ("heldout", "eval_only"):
+                raise ValueError(f"role conflicts with {key}")
+            if "sha256" in s and s["sha256"] is None:
+                raise ValueError("manifest sha256 cannot be null")
+            p = Path(s["path"])
+            if not p.is_absolute():
+                p = (path.parent / p).resolve()
+            out.append(DataSet(
+                id=s.get("id", p.stem),
+                role=role,
                 path=p,
                 repo=s.get("repo"),
                 revision=s.get("revision"),
                 sha256=s.get("sha256"),
                 canary_guid=s.get("canary_guid"),
-            )
-        )
+            ))
+    if not out:
+        raise ValueError("manifest has no datasets")
     return out
 
 
@@ -1134,7 +1173,7 @@ def main(argv: list[str] | None = None) -> int:
             sets.append(_set_from_path(raw, "train"))
         for raw in args.heldout:
             sets.append(_set_from_path(raw, "heldout"))
-    except ValueError as exc:  # includes a manifest sha256 that does not match the file
+    except (ValueError, OSError) as exc:
         sys.stderr.write(f"decontam: refusing to run: {exc}\n")
         return 2
 
