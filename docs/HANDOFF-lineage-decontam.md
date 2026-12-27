@@ -55,10 +55,10 @@ python tools/decontam.py \
 ```bash
 python tools/redact.py --text "<sample>"
 python tools/redact.py --jsonl samples.jsonl --out samples.redacted.jsonl
-python tools/redact.py --deletion-receipt --class redacted_live_sample \
-  --count 12 --out deletion_receipt.json
 ```
 
+- For `--deletion-receipt`, follow the [required inputs](RETENTION.md#recording-a-completed-check).
+  Count alone is insufficient. The tool only records an external caller's completed absence check.
 - Redact before storage. If redaction cannot run, drop the sample.
 - Private data goes only to local models (no `:cloud`, no remote judges).
 - Still open: named yes before deploying the sampler or starting the 90-day
