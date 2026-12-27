@@ -111,15 +111,16 @@ IPV4_RE = re.compile(
     r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b"
 )
 # Take a whole candidate before validating it. Matching a partial address
-# can expose its prefix or suffix. Include mapped IPv4 and optional scope.
+# can expose its prefix or suffix. A single final colon is punctuation,
+# while a trailing double colon is part of the address.
 IPV6_RE = re.compile(
     r"(?<!\w)(?=[0-9a-fA-F]{1,4}:|::)[0-9a-fA-F:]{2,39}"
-    r"(?:(?:\.[0-9]{1,3}){3})?(?!\w)(?:%[a-zA-Z0-9_-]+)?"
+    r"(?:(?:\.[0-9]{1,3}){3})?(?<![^:]:)(?!\w)(?:%[a-zA-Z0-9_-]+)?"
 )
 # Conservative name cues only. Not a NER model.
+_TITLE = r"(?:mr|mrs|ms|mx|dr|prof)\.?\s+"
 NAME_RE = re.compile(
-    r"\b(?i:(?:my name is|i am|i'm|this is)\s+|"
-    r"(?:mr|mrs|ms|mx|dr|prof)\.?\s+)"
+    rf"\b(?i:(?:my name is|i am|i'm|this is)\s+(?:{_TITLE}|(?!{_TITLE}))|{_TITLE})"
     r"([A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})\b"
 )
 

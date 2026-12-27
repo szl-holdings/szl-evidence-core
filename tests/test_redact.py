@@ -99,11 +99,12 @@ class RedactTests(unittest.TestCase):
         self.assertTrue(r.dropped)
 
     def test_mixed_case_cues_keep_name_capitalization_constraints(self):
-        for cue in ("My name is", "I am", "I'm", "THIS IS", "Dr.", "Prof", "mS."):
+        for cue in ("My name is", "I am", "I'm", "THIS IS", "Dr.", "Prof", "mS.", "This is Dr."):
             with self.subTest(cue=cue):
                 r = redact.redact_text(f"{cue} Alice Example and friends.")
                 self.assertEqual(r.text, f"{cue} [REDACTED_NAME] and friends.")
                 self.assertEqual(r.kinds, ["NAME"])
+                self.assertEqual(redact.redact_text(r.text).text, r.text)
         for prose in ("This is a test", "I am trying again", "theorem NatAddZero"):
             self.assertEqual(redact.redact_text(prose).text, prose)
 
@@ -114,6 +115,7 @@ class RedactTests(unittest.TestCase):
                 r = redact.redact_text(f"source [{addr}]:443, then {addr}.")
                 self.assertEqual(r.text, "source [[REDACTED_IPV6]]:443, then [REDACTED_IPV6].")
                 self.assertEqual(r.kinds, ["IPV6"])
+        self.assertEqual(redact.redact_text("fe80::1: request").text, "[REDACTED_IPV6]: request")
         prose = "time 12:34:56 and code a:b:c"
         self.assertEqual(redact.redact_text(prose).text, prose)
 
