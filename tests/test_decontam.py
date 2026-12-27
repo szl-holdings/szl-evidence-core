@@ -2,10 +2,13 @@
 """Tests for tools/decontam.py on small fixtures. No network, no downloads."""
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -217,6 +220,74 @@ class DecontamTests(unittest.TestCase):
         self.assertEqual(v["train_sets"][0]["revision"], "deadbeef")
         self.assertEqual(v["train_sets"][0]["sha256"], decontam.sha256_file(train))
         self.assertEqual(v["heldout_sets"][0]["repo"], "SZLHOLDINGS/szl-heldout-rotation-private")
+
+    def test_grouped_manifest_preserves_pins_and_roles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "pins.json"
+            train = Path(tmp) / "train.jsonl"
+            raw = (FX / "clean_train.jsonl").read_bytes() + b"\r\n"
+            train.write_bytes(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            tr = {"path": train.name, "sha256": "sha256:" + digest.upper()}
+            ho = {"path": str(FX / "clean_heldout.jsonl")}
+            manifest.write_text(json.dumps({"train_sets": [tr], "heldouts": [ho]}))
+            out = Path(tmp) / "verdict.json"
+            rc = decontam.main(["--manifest", str(manifest), "--out", str(out), "--embedder", "off"])
+            self.assertEqual(rc, 0)
+            verdict = json.loads(out.read_text())
+            ref = verdict["train_sets"][0]
+            self.assertEqual(ref["id"], "train")
+            self.assertEqual(ref["sha256"], digest)
+            self.assertTrue(ref["sha256_verified"])
+            self.assertEqual(verdict["heldout_sets"][0]["role"], "heldout")
+
+            ho["role"] = "eval_only"
+            for data in ({"train_sets": [tr], "heldout_sets": [ho]}, [{**tr, "role": "train"}, ho]):
+                manifest.write_text(json.dumps(data))
+                self.assertEqual([s.role for s in decontam.load_manifest(manifest)], ["train", "eval_only"])
+
+    def test_invalid_manifest_refuses_run_without_writing_verdict(self):
+        tr = {"path": str(FX / "clean_train.jsonl"), "role": "train"}
+        ho = {"path": str(FX / "clean_heldout.jsonl"), "role": "heldout"}
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "pins.json"
+            out = Path(tmp) / "verdict.json"
+            (Path(tmp) / "empty.jsonl").write_text("\n")
+            bad_inputs = [
+                {}, [], {"sets": {}}, {"train_sets": [ho]}, {"sets": [tr, ho], "heldouts": [ho]},
+                {"train_sets": [tr], "heldouts": [ho], "heldout_sets": [ho]},
+                [None, ho], [{"path": tr["path"]}, ho],
+            ]
+            for key, value in (
+                ("id", " "), ("role", []), ("path", 1), ("path", "missing.jsonl"),
+                ("path", "empty.jsonl"), ("repo", False), ("revision", " "),
+                ("sha256", None), ("sha256", 1), ("sha256", "x" * 64),
+                ("sha256", decontam.sha256_file(FX / "clean_train.jsonl") + "\n"),
+            ):
+                bad_inputs.append([{**tr, key: value}, ho])
+            for data in bad_inputs:
+                with self.subTest(data=data):
+                    manifest.write_text(json.dumps(data))
+                    rc = decontam.main(["--manifest", str(manifest), "--out", str(out), "--embedder", "off"])
+                    self.assertEqual(rc, 2)
+                    self.assertFalse(out.exists())
+
+    def test_dataset_hash_and_rows_use_one_read(self):
+        path = FX / "clean_train.jsonl"
+        with patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened:
+            ds = decontam.DataSet(id="t", role="train", path=path)
+        opened.assert_called_once_with(path, "rb")
+        self.assertEqual(ds.sha256, hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertTrue(ds.rows)
+
+    def test_in_memory_digest_is_validated_but_never_verified(self):
+        args = dict(id="t", role="train", path=None, rows=[{"text": "fixture"}])
+        for bad in ("", "a" * 63, "a" * 65, "g" * 64, 1):
+            with self.subTest(sha256=bad), self.assertRaisesRegex(ValueError, "sha256"):
+                decontam.DataSet(**args, sha256=bad)
+        ds = decontam.DataSet(**args, sha256="sha256:" + "A" * 64)
+        self.assertEqual(ds.sha256, "a" * 64)
+        self.assertFalse(ds.to_ref()["sha256_verified"])
 
     def test_plugin_embedder_can_fail(self):
         # Deterministic bag-of-tokens vectors so identical texts match.
