@@ -158,3 +158,34 @@ def test_totals_count_each_set_once_and_keep_pair_sizes():
     assert v["totals"]["n_short_heldout_rows"] == 4
     sizes = [(p["n_short_train_rows"], p["n_short_heldout_rows"]) for p in v["per_heldout"]]
     assert sizes == [(1, 3), (2, 3), (1, 1), (2, 1)]
+
+
+def test_lowercase_directives_strip_without_swallowing_open_prose():
+    headers = (
+        "import mylib.basic\nnamespace lowercase\nsection basics\n"
+        "open lowercase\nopen scoped mylib.ops\nend basics\nend lowercase"
+    )
+    assert compare(headers, headers)["verdict"] == "PASS"
+    assert dc.ws_norm(dc.strip_boilerplate(headers + "\nopen the next example")) == "open the next example"
+
+
+@pytest.mark.parametrize("key", ["answer", "output", "solution", "target"])
+@pytest.mark.parametrize("nested", [True, False])
+def test_response_keeps_unstructured_content_for_both_methods(key, nested):
+    seen = []
+
+    def embed(texts):
+        seen.extend(texts)
+        return [[0.0] for _ in texts]
+
+    response = {key: "yes"}
+    row = {"context": LONG, "guid": "excluded-marker",
+           **({"metadata": response} if nested else response)}
+    verdict = compare(row, LONG, dc.CallableEmbedder(embed))
+    assert verdict["totals"]["hits_13gram_content"] == 1
+    assert dc.ws_norm(seen[0]) == f"{LONG} yes"
+
+
+def test_unstructured_answer_is_not_duplicated_or_filtered_out():
+    assert dc.ws_norm(dc.extract_ngram_text({"answer": LONG})) == LONG
+    assert dc.ws_norm(dc.extract_ngram_text({"answer": [LONG]})) == LONG

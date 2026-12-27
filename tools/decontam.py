@@ -66,11 +66,13 @@ FILE_DECL_RE = re.compile(
 )
 # Match complete, conventional Lean directives only. A keyword followed
 # by free-form prose is probe content, even at the beginning of a line.
-_LEAN_NAME = r"[A-Z][\w']*(?:\.[\w']+)*"
+_LEAN_OPEN_MULTI = r"[A-Z][\w']*(?:\.[\w']+)*"
+_LEAN_NAME = r"[A-Za-z_][\w']*(?:\.[\w']+)*"
 IMPORT_LINE_RE = re.compile(
     rf"(?m)^[ \t]*(?:prelude|(?:section|end)(?:[ \t]+{_LEAN_NAME})?"
     rf"|(?:import|namespace)[ \t]+{_LEAN_NAME}"
-    rf"|open(?:[ \t]+scoped)?(?:[ \t]+{_LEAN_NAME})+)[ \t]*\r?$"
+    # Lowercase names are valid, but arbitrary words after "open" can be prose.
+    rf"|open(?:[ \t]+scoped)?(?:[ \t]+{_LEAN_NAME}|(?:[ \t]+{_LEAN_OPEN_MULTI})+))[ \t]*\r?$"
 )
 IMPORTISH = {
     "import",
@@ -224,16 +226,19 @@ def extract_ngram_text(row: dict, *, strip: bool = True) -> str:
             if m.get("content"):
                 parts.append(str(m["content"]))
     md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    response_keys = ("answer", "output", "target", "solution")
+    responses = []
     for k in (
         "header", "block_text", "text", "question", "problem", "prompt",
         "statement", "input", "instruction", "query", "goal", "code",
         "canonical_solution", "prompt_text", "task", "body", "stem",
-        "probe", "completion", "response", "answer", "output", "target", "solution",
+        "probe", "completion", "response", *response_keys,
     ):
         for src in (row, md):
             v = src.get(k) if isinstance(src, dict) else None
             if isinstance(v, str) and v.strip():
-                parts.append(v.strip())
+                (responses if k in response_keys else parts).append(v.strip())
+    before_choices = len(parts)
     for k in ("choices", "options", "endings"):
         v = row.get(k)
         if isinstance(v, list):
@@ -251,7 +256,15 @@ def extract_ngram_text(row: dict, *, strip: bool = True) -> str:
                     "id", "name", "decl", "row_key", "uid", "example_id", "task_id", "probe_id"}
         if isinstance(row.get("_value"), str):
             parts.append(row["_value"])
-        parts.append(extract_text({k: v for k, v in row.items() if k not in excluded}))
+        # Only a collected string can be omitted from fallback. Nested
+        # values, such as lists of answers, still need recursive extraction.
+        excluded.update(k for k in response_keys if isinstance(row.get(k), str))
+        fallback = extract_text({k: v for k, v in row.items() if k not in excluded})
+        if fallback:
+            parts.append(fallback)
+        parts.extend(responses)
+    else:
+        parts[before_choices:before_choices] = responses
     text = "\n".join(parts)
     if strip:
         # Unwrap in place so prose and multiple blocks stay in source order.
