@@ -35,7 +35,7 @@ import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Protocol
+from typing import Any, Protocol
 from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -43,6 +43,7 @@ from urllib.request import Request, urlopen
 
 SCHEMA_VERSION = "1.0.0"
 NGRAM = 13
+SHORT_CONTAINMENT_MIN = 4
 BOILERPLATE_DF_FRAC = 0.05
 BOILERPLATE_DF_MIN = 5
 DEFAULT_EMBED_THRESHOLD = 0.85
@@ -65,9 +66,15 @@ FILE_DECL_RE = re.compile(
     r"File:\s*\S+\s*Declaration:\s*(?:theorem|lemma|def)\s+\S+",
     re.I,
 )
-# Lean / module import and section headers. Stripped before matching.
+# Match complete, conventional Lean directives only. A keyword followed
+# by free-form prose is probe content, even at the beginning of a line.
+_LEAN_OPEN_MULTI = r"[A-Z][\w']*(?:\.[\w']+)*"
+_LEAN_NAME = r"[A-Za-z_][\w']*(?:\.[\w']+)*"
 IMPORT_LINE_RE = re.compile(
-    r"(?m)^\s*(?:import|open|namespace|section|end|prelude)\b[^\n]*\n?"
+    rf"(?m)^[ \t]*(?:prelude|(?:section|end)(?:[ \t]+{_LEAN_NAME})?"
+    rf"|(?:import|namespace)[ \t]+{_LEAN_NAME}"
+    # Lowercase names are valid, but arbitrary words after "open" can be prose.
+    rf"|open(?:[ \t]+scoped)?(?:[ \t]+{_LEAN_NAME}|(?:[ \t]+{_LEAN_OPEN_MULTI})+))[ \t]*\r?$"
 )
 IMPORTISH = {
     "import",
@@ -160,25 +167,25 @@ def df_threshold(n_rows: int) -> int:
     return max(BOILERPLATE_DF_MIN, int(BOILERPLATE_DF_FRAC * n_rows))
 
 
-def _collect_strings(obj: Any, into: list[str], depth: int = 0) -> None:
+def _collect_strings(obj: Any, into: list[str], depth: int = 0, *, raw: bool = False) -> None:
     if depth > 8 or obj is None:
         return
     if isinstance(obj, str):
         s = obj.strip()
-        if s and not s.startswith("sha256:") and len(s) >= 8:
+        if s and (raw or (not s.startswith("sha256:") and len(s) >= 8)):
             into.append(s)
         return
     if isinstance(obj, (int, float, bool)):
         return
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if str(k).startswith("_"):
+            if str(k).startswith("_") and not (raw and k == "_value"):
                 continue
-            _collect_strings(v, into, depth + 1)
+            _collect_strings(v, into, depth + 1, raw=raw)
         return
     if isinstance(obj, (list, tuple)):
         for v in obj:
-            _collect_strings(v, into, depth + 1)
+            _collect_strings(v, into, depth + 1, raw=raw)
 
 
 def extract_text(row: dict) -> str:
@@ -212,9 +219,8 @@ def extract_ngram_text(row: dict, *, strip: bool = True) -> str:
     """Text used for 13-gram overlap.
 
     Uses chat user/assistant content (not the system prompt) plus Lean
-    headers / fenced bodies / standard question fields. Metadata is
-    excluded so a shared curriculum wrapper cannot make every train row
-    overlap every holdout row.
+    headers, fenced bodies, surrounding prose and question/answer fields.
+    Only named content fields are read from metadata.
     """
     parts: list[str] = []
     msgs = row.get("messages")
@@ -230,16 +236,19 @@ def extract_ngram_text(row: dict, *, strip: bool = True) -> str:
             if m.get("content"):
                 parts.append(str(m["content"]))
     md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    response_keys = ("answer", "output", "target", "solution")
+    responses = []
     for k in (
         "header", "block_text", "text", "question", "problem", "prompt",
         "statement", "input", "instruction", "query", "goal", "code",
         "canonical_solution", "prompt_text", "task", "body", "stem",
-        "probe", "completion", "response",
+        "probe", "completion", "response", *response_keys,
     ):
         for src in (row, md):
             v = src.get(k) if isinstance(src, dict) else None
             if isinstance(v, str) and v.strip():
-                parts.append(v.strip())
+                (responses if k in response_keys else parts).append(v.strip())
+    before_choices = len(parts)
     for k in ("choices", "options", "endings"):
         v = row.get(k)
         if isinstance(v, list):
@@ -251,20 +260,26 @@ def extract_ngram_text(row: dict, *, strip: bool = True) -> str:
                 elif isinstance(vv, str):
                     parts.append(vv)
     if not parts:
-        parts.append(extract_text(row))
+        # Preserve unstructured rows without reintroducing excluded chat
+        # roles, generic identifiers or canaries as overlap evidence.
+        excluded = {"messages", "metadata", "guid", "canary", "canary_guid",
+                    "id", "name", "decl", "row_key", "uid", "example_id", "task_id", "probe_id"}
+        if isinstance(row.get("_value"), str):
+            parts.append(row["_value"])
+        # Only a collected string can be omitted from fallback. Nested
+        # values, such as lists of answers, still need recursive extraction.
+        excluded.update(k for k in response_keys if isinstance(row.get(k), str))
+        fallback = extract_text({k: v for k, v in row.items() if k not in excluded})
+        if fallback:
+            parts.append(fallback)
+        parts.extend(responses)
+    else:
+        parts[before_choices:before_choices] = responses
     text = "\n".join(parts)
     if strip:
+        # Unwrap in place so prose and multiple blocks stay in source order.
+        text = FENCE_RE.sub(r"\n\1\n", text)
         text = strip_boilerplate(text)
-        fences = FENCE_RE.findall(text)
-        if fences:
-            lean_extra: list[str] = []
-            for k in ("header", "block_text"):
-                for src in (row, md):
-                    v = src.get(k) if isinstance(src, dict) else None
-                    if isinstance(v, str) and v.strip():
-                        lean_extra.append(strip_boilerplate(v.strip()))
-            text = "\n".join(fences + lean_extra)
-            text = strip_boilerplate(text)
     return text
 
 
@@ -280,13 +295,12 @@ def row_id(row: dict, fallback_prefix: str, idx: int) -> str:
 
 
 def row_canary(row: dict) -> str | None:
-    for k in ("canary_guid", "canary", "guid"):
-        v = row.get(k)
-        if v:
-            return str(v)
-        md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-        if md.get(k):
-            return str(md[k])
+    md = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+    for key in ("canary_guid", "canary"):
+        for source in (row, md):
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
     return None
 
 
@@ -361,7 +375,7 @@ class Embedder(Protocol):
     model: str
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        ...
+        raise NotImplementedError
 
 
 class UnavailableEmbedder:
@@ -650,7 +664,7 @@ def _index_set(ds: DataSet, *, strip: bool) -> dict[str, Any]:
     ids: list[str] = []
     canaries: list[str] = []
     row_grams: list[set[tuple[str, ...]]] = []
-    short_texts: dict[str, list[str]] = defaultdict(list)
+    short_spans: dict[tuple[str, ...], list[int]] = defaultdict(list)
     n_short = 0
     for i, r in enumerate(ds.rows):
         rid = row_id(r, ds.id, i)
@@ -661,12 +675,9 @@ def _index_set(ds: DataSet, *, strip: bool) -> dict[str, Any]:
         grams = ngrams(toks)
         row_grams.append(grams)
         if not grams:
-            # Fewer than 13 tokens: no 13-gram can exist, so the row is invisible to the n-gram
-            # method. Count it (reported in the verdict) and keep its normalised text for an
-            # exact whole-row match.
             n_short += 1
-            if toks:
-                short_texts[" ".join(toks).casefold()].append(rid)
+            if strip and toks:
+                short_spans[tuple(t.casefold() for t in toks)].append(i)
         for g in grams:
             ng_index[g].append(rid)
             df[g] += 1
@@ -687,10 +698,35 @@ def _index_set(ds: DataSet, *, strip: bool) -> dict[str, Any]:
         "stmts": stmts,
         "canaries": canaries,
         "row_grams": row_grams,
-        "short_texts": short_texts,
+        "short_spans": short_spans,
         "n_short": n_short,
         "df_threshold": df_threshold(len(ds.rows)),
     }
+
+
+def _short_containment(
+    spans: dict[tuple[str, ...], list[int]], texts: list[str]
+) -> tuple[set[int], set[int]]:
+    """Return row positions on both sides of strict short-row containment.
+
+    Probe only lengths present in the short index (at most 4..12). Never
+    compare every pair of rows or materialize a corpus of smaller n-grams.
+    """
+    widths = sorted({len(span) for span in spans if len(span) >= SHORT_CONTAINMENT_MIN})
+    matched: set[tuple[str, ...]] = set()
+    containers: set[int] = set()
+    if widths:
+        for i, text in enumerate(texts):
+            seq = tuple(t.casefold() for t in tokens(text))
+            for width in widths:
+                if width >= len(seq):
+                    break
+                for start in range(len(seq) - width + 1):
+                    window = seq[start : start + width]
+                    if window in spans:
+                        matched.add(window)
+                        containers.add(i)
+    return {i for span in matched for i in spans[span]}, containers
 
 
 def _compare_pair(
@@ -713,7 +749,14 @@ def _compare_pair(
     name_rows: set[str] = set()
     stmt_rows: set[str] = set()
     dup_rows: set[str] = set()
-    short_rows: set[str] = set()
+    # A short hit always requires one complete nonempty row. Keep the
+    # train positions so repeated occurrences and opposing rows count once.
+    short_rows, _ = _short_containment(tr["short_spans"], ev["texts"])
+    _, containing_rows = _short_containment(ev["short_spans"], tr["texts"])
+    short_rows.update(containing_rows)
+    for span, positions in tr["short_spans"].items():
+        if span in ev["short_spans"]:
+            short_rows.update(positions)
 
     # Heldout-rare, non-import 13-grams per heldout row, and which heldout rows own each gram.
     # Frequent heldout grams (>= eval_thr rows) are template text and are left out of the
@@ -726,11 +769,7 @@ def _compare_pair(
         for g in rare:
             gram_to_ev_rows[g].append(j)
 
-    # Per train row, official 13-gram (stripped, DF-filtered, not importish).
-    train_grams_by_row: list[set[tuple[str, ...]]] = []
-    for r in train.rows:
-        train_grams_by_row.append(ngrams(tokens(extract_ngram_text(r, strip=True))))
-
+    train_grams_by_row = tr["row_grams"]
     ev_grams_for = ev["ng_index"]
     ev_df = ev["df"]
     ev_raw_index = ev_raw["ng_index"]
@@ -759,7 +798,7 @@ def _compare_pair(
                 break
         if not official_hit:
             # raw-side overlap that vanished after strip = boilerplate-only
-            raw_grams = ngrams(tokens(extract_ngram_text(r, strip=False)))
+            raw_grams = tr_raw["row_grams"][i]
             for g in raw_grams:
                 if ev_raw_index.get(g):
                     if tr_raw_df[g] >= raw_thr_t or ev_raw_df.get(g, 0) >= raw_thr_e or gram_is_importish(g):
@@ -788,14 +827,7 @@ def _compare_pair(
                     break
         if dup_hit:
             dup_rows.add(rid)
-        # Short rows (< 13 tokens) cannot form a 13-gram; compare the whole normalised row.
-        short_hit = False
-        if not train_grams_by_row[i]:
-            ttoks = tokens(extract_ngram_text(r, strip=True))
-            if ttoks and " ".join(ttoks).casefold() in ev["short_texts"]:
-                short_hit = True
-                short_rows.add(rid)
-        if official_hit or dup_hit or short_hit:
+        if official_hit or dup_hit or i in short_rows:
             content_rows.add(rid)
         elif boiler_hit:
             boiler_rows.add(rid)
@@ -814,14 +846,14 @@ def _compare_pair(
     canary_hits = 0
     canaries = list(dict.fromkeys(ev["canaries"] + ([heldout.canary_guid] if heldout.canary_guid else [])))
     if canaries:
-        haystacks = []
-        for r in train.rows:
-            haystacks.append(extract_text(r))
-        blob = "\n".join(haystacks)
+        haystacks: list[str] = []
+        for row in train.rows:
+            # Explicit markers may be shorter than extract_text's cutoff.
+            _collect_strings(row, haystacks, raw=True)
         for c in canaries:
-            if c and c in blob:
+            marker = re.compile(rf"(?<![\w-]){re.escape(c)}(?![\w-])")
+            if any(marker.search(field) for field in haystacks):
                 canary_hits += 1
-                content_rows.add(f"canary:{c}")
 
     # Embeddings on stripped text
     emb_hits: int | None
@@ -858,10 +890,10 @@ def _compare_pair(
         "hits_embedding": emb_hits,
         "hits_canary": canary_hits,
         "content_vs_boilerplate": {
-            "content_rows": len({rid for rid in content_rows if not str(rid).startswith("canary:")}),
+            "content_rows": len(content_rows),
             "boilerplate_only_rows": len(boiler_only),
         },
-        "_content_row_ids": sorted({rid for rid in content_rows if not str(rid).startswith("canary:")}),
+        "_content_row_ids": sorted(content_rows),
     }
 
 
@@ -872,8 +904,7 @@ def _fix_content_count(pair: dict[str, Any], train: DataSet, heldout: DataSet) -
     fail decisions. The published 13-gram content count should be the n-gram
     hits only. Recompute here so the schema field means what it says.
     """
-    # We already have content_vs_boilerplate.content_rows as union of fail
-    # reasons minus canaries. For hits_13gram_content we recount n-gram only.
+    # For hits_13gram_content we recount n-gram only.
     tr_thr = df_threshold(len(train.rows))
     ev_idx = _index_set(heldout, strip=True)
     ev_thr = ev_idx["df_threshold"]
@@ -914,9 +945,16 @@ def run_decontam(
     emb_status = getattr(embedder, "status", "UNAVAILABLE")
     emb_reason = getattr(embedder, "reason", None)
     per: list[dict[str, Any]] = []
-    for ho in heldouts:
-        for tr in trains:
+    n_short_train = n_short_heldout = 0
+    for ho_index, ho in enumerate(heldouts):
+        for tr_index, tr in enumerate(trains):
             pair = _compare_pair(tr, ho, embedder=embedder, embed_threshold=embed_threshold)
+            # Each input set contributes its size once, independent of
+            # the number of opposing sets or the uniqueness of set IDs.
+            if ho_index == 0:
+                n_short_train += pair["n_short_train_rows"]
+            if tr_index == 0:
+                n_short_heldout += pair["n_short_heldout_rows"]
             pair = _fix_content_count(pair, tr, ho)
             # drop internal keys from published pair
             pair.pop("_content_row_ids", None)
@@ -937,8 +975,8 @@ def run_decontam(
         "hits_exact_statement": _sum("hits_exact_statement") or 0,
         "hits_embedding": _sum("hits_embedding"),
         "hits_canary": _sum("hits_canary") or 0,
-        "n_short_train_rows": _sum("n_short_train_rows") or 0,
-        "n_short_heldout_rows": _sum("n_short_heldout_rows") or 0,
+        "n_short_train_rows": n_short_train,
+        "n_short_heldout_rows": n_short_heldout,
     }
     fail_reasons: list[str] = []
     if totals["hits_13gram_content"]:
@@ -946,7 +984,10 @@ def run_decontam(
     if totals["hits_heldout_duplicate"]:
         fail_reasons.append(f"{totals['hits_heldout_duplicate']} train row(s) duplicate a heldout/eval row (>= {ROW_DUP_FRAC:g} of its rare 13-grams), even though the grams are frequent in train")
     if totals["hits_short_exact"]:
-        fail_reasons.append(f"{totals['hits_short_exact']} short (< {NGRAM} token) train row(s) exactly match a short heldout/eval row")
+        fail_reasons.append(
+            f"{totals['hits_short_exact']} train row(s) share an exact short row with a heldout/eval row "
+            f"(whole-row equality or contiguous containment of {SHORT_CONTAINMENT_MIN}–{NGRAM - 1} tokens)"
+        )
     if totals["hits_exact_name"]:
         fail_reasons.append(f"{totals['hits_exact_name']} train row(s) share an exact declaration name with a heldout/eval row")
     if totals["hits_exact_statement"]:
@@ -985,7 +1026,7 @@ def run_decontam(
             "ngram": {
                 "n": NGRAM,
                 "status": ngram_run,
-                "normalization": 'NFC, " ".join(text.split()), n=13 locked; system prompts and metadata excluded',
+                "normalization": 'NFC, " ".join(text.split()), n=13 locked; system/developer prompts excluded, metadata allowlisted',
                 "boilerplate_rule": (
                     f"an n-gram appearing in at least max({BOILERPLATE_DF_MIN}, "
                     f"{BOILERPLATE_DF_FRAC}*n_rows) rows of a set is ignored; "
@@ -994,9 +1035,10 @@ def run_decontam(
                 ),
                 "wrapper_and_import_strip": True,
                 "short_row_policy": (
-                    f"rows under {NGRAM} tokens cannot form a 13-gram; they are counted "
-                    "(totals.n_short_*_rows) and compared by exact whole-row match only. Substring or "
-                    "paraphrase overlap involving a short row is UNKNOWN (not scanned)."
+                    f"rows under {NGRAM} tokens are counted once per set. hits_short_exact counts "
+                    "train rows per pair with a nonempty, casefolded whole-row match or a complete "
+                    f"short row of at least {SHORT_CONTAINMENT_MIN} tokens as a contiguous subsequence "
+                    "of a longer row in either direction. Other short-row overlap is UNKNOWN."
                 ),
                 "heldout_duplicate_rule": (
                     f"a train row sharing >= {ROW_DUP_FRAC:g} of a heldout row's heldout-rare 13-grams "
@@ -1032,7 +1074,8 @@ def run_decontam(
         "notes": (
             "n=13 was not loosened. SFT wrappers and import headers were stripped before matching. "
             "Boilerplate-only 13-gram hits do not fail the gate, but a train row that duplicates a heldout row does. "
-            "Short rows (< 13 tokens) get an exact whole-row match only; other overlap involving them is UNKNOWN. "
+            "Short rows match by equality or contiguous whole-row containment (4–12 tokens). "
+            "Other short-row overlap is UNKNOWN. "
             "Embedding similarity, when UNAVAILABLE, is skipped and does not by itself fail or pass the gate. "
             "rotation_verdict maps PASS->CLEAN and FAIL->CONTAMINATED for "
             "SZLHOLDINGS/szl-heldout-rotation-private rotation-schema.json."
