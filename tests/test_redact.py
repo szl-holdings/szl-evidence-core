@@ -2,10 +2,14 @@
 """Tests for tools/redact.py. No network."""
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -94,15 +98,61 @@ class RedactTests(unittest.TestCase):
         r = redact.redact_text(None)  # type: ignore
         self.assertTrue(r.dropped)
 
-    def test_deletion_receipt(self):
-        rec = redact.deletion_receipt(data_class="redacted_production_samples", count=4, operator="test")
-        self.assertEqual(rec["receipt_type"], "deletion")
-        self.assertEqual(rec["items_count"], 4)
-        self.assertNotIn("samples", rec)
-        self.assertEqual(len(rec["receipt_sha256"]), 64)
-        # Content must not appear.
-        blob = json.dumps(rec)
-        self.assertNotIn("@", blob)  # no emails smuggled in
+    def test_mixed_case_cues_keep_name_capitalization_constraints(self):
+        for cue in ("My name is", "I am", "I'm", "THIS IS", "Dr.", "Prof", "mS.", "This is Dr."):
+            with self.subTest(cue=cue):
+                r = redact.redact_text(f"{cue} Alice Example and friends.")
+                self.assertEqual(r.text, f"{cue} [REDACTED_NAME] and friends.")
+                self.assertEqual(r.kinds, ["NAME"])
+                self.assertEqual(redact.redact_text(r.text).text, r.text)
+        for prose in ("This is a test", "I am trying again", "theorem NatAddZero"):
+            self.assertEqual(redact.redact_text(prose).text, prose)
+
+    def test_whole_ipv6_addresses_and_delimiters(self):
+        for addr in ("fe80::1", "2001:db8::", "2001:db8::1234:5678", "::1", "::",
+                     "FE80::a%eth0", "::ffff:192.0.2.8", "1:2:3:4:5:6:7:8"):
+            with self.subTest(addr=addr):
+                r = redact.redact_text(f"source [{addr}]:443, then {addr}.")
+                self.assertEqual(r.text, "source [[REDACTED_IPV6]]:443, then [REDACTED_IPV6].")
+                self.assertEqual(r.kinds, ["IPV6"])
+        self.assertEqual(redact.redact_text("fe80::1: request").text, "[REDACTED_IPV6]: request")
+        prose = "time 12:34:56 and code a:b:c"
+        self.assertEqual(redact.redact_text(prose).text, prose)
+
+    def test_synthetic_jwt_in_text_and_nested_values(self):
+        # Deliberately synthetic fragments, no encoded credentials or keys.
+        token = ".".join(("eyJFixture", "fake_Payload", "fake-Signature_"))
+        r = redact.redact_text(f"({token}), Bearer {token}")
+        self.assertEqual(r.text, "([REDACTED_JWT]), [REDACTED_BEARER]")
+        self.assertEqual(redact.redact_text(r.text).text, r.text)
+        result, kinds, dropped, _ = redact.redact_obj({"prompt": [token, "v1.2.3"]})
+        self.assertFalse(dropped)
+        self.assertEqual(result, {"prompt": ["[REDACTED_JWT]", "v1.2.3"]})
+        self.assertEqual(kinds, ["JWT"])
+        bad_key = redact.redact_obj({token: "first", "[REDACTED_JWT]": "second"})
+        self.assertEqual(bad_key, (None, ["JWT"], True, "sensitive_key_name"))
+        self.assertEqual(redact.redact_text(".".join(("eyJFixture", "dummy", ""))).text,
+                         "[REDACTED_JWT]")
+        with patch.object(redact, "RULES", [rule for rule in redact.RULES if rule[0] != "JWT"]):
+            r = redact.redact_text(token)
+            self.assertTrue(r.dropped)
+            self.assertEqual(r.reason, "residual_high_risk:JWT")
+            self.assertIsNone(r.as_dict()["text"])
+
+    def test_escaped_assignments_preserve_json_and_do_not_leave_tails(self):
+        for value in ('fixture"tail', 'a\\b', 'ends\\', 'a\\"b', 'line\nbreak',
+                      '[REDACTED_FAKE]"tail'):
+            with self.subTest(value=value):
+                r = redact.redact_text(json.dumps({"api_key": value, "keep": 1}))
+                self.assertFalse(r.dropped)
+                self.assertEqual(json.loads(r.text), {"api_key": "[REDACTED_ASSIGNED_SECRET]", "keep": 1})
+                self.assertEqual(redact.redact_text(r.text).text, r.text)
+        r = redact.redact_text(r"password='fake\'tail\\end' ok")
+        self.assertEqual(r.text, "password='[REDACTED_ASSIGNED_SECRET]' ok")
+        for malformed in ('token="unfinished', 'pwd="fixture' + "\\", r"password='fake\'"):
+            r = redact.redact_text(malformed)
+            self.assertTrue(r.dropped)
+            self.assertNotIn("fixture", json.dumps(r.as_dict()))
 
     # ---- Kimi review (draft PR #40): quoted assignments, sk-proj keys, residual check ----
     # All values below are dummy strings.
@@ -164,10 +214,74 @@ class RedactTests(unittest.TestCase):
         self.assertEqual({k: red[k] for k in ("token", "pwd", "client_secret")},
                          {k: "[REDACTED_FIELD]" for k in ("token", "pwd", "client_secret")})
 
-
     def test_cli_text(self):
         rc = redact.main(["--text", "mail me at ada@example.com"])
         self.assertEqual(rc, 0)
+
+
+class ReceiptTests(unittest.TestCase):
+    """Synthetic caller reports only. No storage operations or real checks."""
+
+    def setUp(self):
+        self.inputs = dict(
+            data_class="redacted_live_sample", count=2, operator="fixture-only",
+            deleted_at="2000-01-01T00:00:00Z", object_digests=["A" * 64, "b" * 64],
+            method="unlink", verification="stat_absent",
+        )
+
+    def test_receipt_binds_all_metadata_and_digests(self):
+        rec = redact.deletion_receipt(**self.inputs)
+        self.assertEqual(rec["schema"], "szl.deletion_receipt/v1")
+        self.assertEqual(rec["receipt_type"], "deletion")
+        self.assertEqual(rec["items_count"], 2)
+        self.assertEqual(rec["object_digests"], ["a" * 64, "b" * 64])
+        self.assertEqual(rec["verification_source"], "caller_reported")
+        for field in ("deleted_at", "method", "verification", "operator", "data_class"):
+            self.assertEqual(rec[field], self.inputs[field])
+        self.assertNotIn("note", rec)
+        self.assertNotIn("samples", rec)
+        digest = rec.pop("digest")
+        self.assertEqual(rec.pop("receipt_sha256"), digest)
+        body = json.dumps(rec, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self.assertEqual(hashlib.sha256(body).hexdigest(), digest)
+        for change in (dict(method="shred"), dict(object_digests=["b" * 64, "a" * 64])):
+            other = redact.deletion_receipt(**(self.inputs | change))
+            self.assertNotEqual(other["digest"], digest)
+
+    def test_incomplete_or_unsafe_receipts_are_rejected(self):
+        for change in (
+            dict(count=0, object_digests=[]), dict(count=1), dict(count=True, object_digests=["a" * 64]),
+            dict(object_digests=["z" * 64, "b" * 64]), dict(object_digests=["a" * 64 + "\n", "b" * 64]),
+            dict(object_digests="a" * 64), dict(inventory_sha256="fixture"),
+            dict(method="unknown"), dict(verification="pending"), dict(verification=None),
+            dict(data_class="unknown"), dict(operator=""), dict(operator="fixture@example.com"),
+            dict(operator="hf_" + "a" * 24), dict(deleted_at="2000-02-30T00:00:00Z"),
+            dict(deleted_at="9999-01-01T00:00:00Z"), dict(deleted_at="2000-01-01"),
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                redact.deletion_receipt(**(self.inputs | change))
+        with self.assertRaises(TypeError):
+            redact.deletion_receipt(**self.inputs, note="free text")
+
+    def test_receipt_cli_requires_explicit_evidence_before_output(self):
+        args = ["--deletion-receipt", "--class", "redacted_live_sample", "--count", "2"]
+        evidence = ["--object-digest", "a" * 64, "--object-digest", "b" * 64,
+                    "--deleted-at", self.inputs["deleted_at"], "--operator", "fixture-only",
+                    "--method", "object_store_lifecycle", "--verification", "list_absent"]
+        for missing in ([], evidence[:-2], evidence[:-1] + ["pending"]):
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()), patch.object(Path, "open") as opened:
+                with self.assertRaises(SystemExit) as error:
+                    redact.main(args + missing + ["--out", "unused.json"])
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(out.getvalue(), "")
+                opened.assert_not_called()
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(redact.main(args + evidence), 0)
+        rec = json.loads(output.getvalue())
+        self.assertEqual(rec["verification"], "list_absent")
+        self.assertEqual(rec["method"], "object_store_lifecycle")
+        self.assertEqual(rec["object_digests"], ["a" * 64, "b" * 64])
 
 
 if __name__ == "__main__":

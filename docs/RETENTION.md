@@ -58,6 +58,15 @@ allowed.
 - Names where detectable (introductions such as "my name is …", and
   capitalized First Last pairs after a short non-name blocklist)
 
+The current name heuristic recognizes capitalized names after case-insensitive
+introductions and titles. Uncued pairs remain a gap. IPv6 candidates are
+validated as whole addresses. Standalone compact JWT-like strings with a
+recognizable encoded JSON header have a dedicated high-risk rule. No token
+is authenticated. Quoted assignments support escaped quotes and backslashes.
+An unterminated quoted assignment drops the sample in fail-closed mode.
+A JSON field name that needs redaction also drops the sample to avoid
+collisions between rewritten keys.
+
 Replacement markers are typed (`[REDACTED_EMAIL]`, `[REDACTED_PHONE]`,
 `[REDACTED_TOKEN]`, `[REDACTED_IPV4]`, `[REDACTED_IPV6]`,
 `[REDACTED_PRIVATE_KEY]`, `[REDACTED_NAME]`) so graders can see that a slot
@@ -100,13 +109,34 @@ A deletion receipt is a small JSON object with:
 - `verification` (`stat_absent`, `list_absent`, or an equivalent check)
 - `digest` of the receipt body
 
-NOT YET IMPLEMENTED: `tools/redact.py --deletion-receipt` currently emits only `receipt_type`, `schema_version`,
-`data_class`, `items_count`, `deleted_at`, `operator`, `inventory_sha256`, `note` and `receipt_sha256`. The
-`object_digests`, `method` and `verification` fields above are policy requirements that the tool does not
-produce or check yet; until it does, a receipt from the tool does not prove verified deletion.
+### Recording a completed check
 
-Write the receipt only after verification shows the object is gone. Do not
-embed leftover payload in the receipt.
+Only issue a receipt after the caller has confirmed absence for **every**
+object. The tool formats caller-reported results (`verification_source` is
+`caller_reported`). It never deletes, probes storage, or independently
+establishes that deletion occurred. The digest binds the supplied metadata.
+It cannot authenticate the caller or the reported result.
+
+Count-only calls are rejected. Both the Python function and CLI require the
+following inputs. Use separate receipts for different methods or checks.
+
+- `--class` from the table and a positive `--count`.
+- One `--object-digest` per object in inventory order, each exactly 64 hex
+  characters. Hex is normalized to lowercase. Equal contents can have equal
+  digests. The optional Python `inventory_sha256` cannot replace this list.
+- `--method` from `unlink`, `shred`, or `object_store_lifecycle`.
+- `--verification` from `stat_absent` or `list_absent`. Neither has a default.
+  Omit the receipt entirely on a missing, pending, failed or partial check.
+- `--deleted-at` in UTC (`YYYY-MM-DDTHH:MM:SSZ`), no later than now.
+- `--operator` as a non-sensitive identifier of 1–64 ASCII letters, digits,
+  underscores or hyphens starting with a letter or digit. Never supply
+  payloads, credentials, paths, names or email addresses. Free-form notes
+  are no longer accepted.
+
+The CLI writes to stdout or creates a new `--out` file. The SHA-256 fields
+`digest` and `receipt_sha256` cover the same JSON body with both hash fields
+omitted, sorted keys, no extra whitespace, ASCII escaping and UTF-8 encoding.
+The existing `receipt_type`, `schema_version` and `items_count` remain.
 
 ## What this draft does not do
 
