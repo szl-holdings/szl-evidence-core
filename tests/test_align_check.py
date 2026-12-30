@@ -69,22 +69,25 @@ class ManifestTests(unittest.TestCase):
         for path in special_modes:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
-        original_stat, original_open = os.stat, Path.open
+        original_is_file, original_is_dir, original_open = Path.is_file, Path.is_dir, Path.open
 
-        def special_stat(path, *args, **kwargs):
-            result = original_stat(path, *args, **kwargs)
-            # os.stat accepts file descriptors as well as string/path-like paths.
-            mode = None if isinstance(path, int) else special_modes.get(Path(os.fsdecode(path)))
-            if mode is not None:
-                return os.stat_result((mode | 0o600, *result[1:]))
-            return result
+        def special_is_file(path, *args, **kwargs):
+            if path in special_modes:
+                return stat.S_ISREG(special_modes[path])
+            return original_is_file(path, *args, **kwargs)
+
+        def special_is_dir(path, *args, **kwargs):
+            if path in special_modes:
+                return stat.S_ISDIR(special_modes[path])
+            return original_is_dir(path, *args, **kwargs)
 
         def regular_open(path, *args, **kwargs):
             self.assertNotIn(path, special_modes, "special entries must never be opened")
             return original_open(path, *args, **kwargs)
 
-        # Python 3.14 routes is_file/is_dir through os.path rather than Path.stat.
-        with mock.patch("os.stat", side_effect=special_stat), \
+        # Mock public classification contracts independently of pathlib's stat internals.
+        with mock.patch.object(Path, "is_file", autospec=True, side_effect=special_is_file), \
+                mock.patch.object(Path, "is_dir", autospec=True, side_effect=special_is_dir), \
                 mock.patch.object(Path, "open", autospec=True, side_effect=regular_open):
             self.assertTrue(all(path.exists() for path in special_modes))
             manifest = ac.build_manifest(a, prefix="pkg/")
