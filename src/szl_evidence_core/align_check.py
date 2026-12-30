@@ -59,8 +59,8 @@ _CHUNK = 1 << 20
 def build_manifest(root: Path, *, prefix: str = "") -> dict[str, Any]:
     """Deterministic ``path -> prefixed sha256`` manifest of a directory tree.
 
-    Regular files only. Symlinks anywhere under ``root`` are recorded as
-    problems rather than followed. Paths are POSIX-style and relative to
+    Regular files only. Symlinks and special entries under ``root`` are
+    recorded as problems rather than opened. Paths are POSIX-style and relative to
     ``root``, optionally under ``prefix`` so a subtree can be compared as a
     subtree on the other side.
     """
@@ -90,7 +90,7 @@ def build_manifest(root: Path, *, prefix: str = "") -> dict[str, Any]:
                         h.update(block)
                 files[rel] = "sha256:" + h.hexdigest()
             # anything else (fifo, socket, broken): flagged via links path set
-            elif not entry.exists():
+            else:
                 links.append(rel)
     manifest: dict[str, Any] = {
         "schema": MANIFEST_SCHEMA,

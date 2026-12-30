@@ -2,11 +2,16 @@
 # © 2026 SZL Holdings · Stephen P. Lutar · ORCID 0009-0001-0110-4173
 """Adversarial tests for align_check (stdlib unittest, no network)."""
 
+import errno
 import json
+import os
+import socket
+import stat
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -50,6 +55,98 @@ class ManifestTests(unittest.TestCase):
         m = ac.build_manifest(a)
         self.assertNotIn("link.txt", m["files"])
         self.assertEqual(m["symlinks_or_specials"], ["link.txt"])
+
+    def test_existing_special_types_are_reported_without_opening(self):
+        a = self.root / "a"
+        make_tree(a, {"keep.txt": "same"})
+        expected_files = ac.build_manifest(a, prefix="pkg/")["files"]
+        special_modes = {
+            a / "nested" / "fifo": stat.S_IFIFO,
+            a / "socket": stat.S_IFSOCK,
+            a / "char": stat.S_IFCHR,
+            a / "nested" / "block": stat.S_IFBLK,
+        }
+        for path in special_modes:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        original_stat, original_open = Path.stat, Path.open
+
+        def special_stat(path, *args, **kwargs):
+            result = original_stat(path, *args, **kwargs)
+            if path in special_modes:
+                return os.stat_result((special_modes[path] | 0o600, *result[1:]))
+            return result
+
+        def regular_open(path, *args, **kwargs):
+            self.assertNotIn(path, special_modes, "special entries must never be opened")
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", autospec=True, side_effect=special_stat), \
+                mock.patch.object(Path, "open", autospec=True, side_effect=regular_open):
+            self.assertTrue(all(path.exists() for path in special_modes))
+            manifest = ac.build_manifest(a, prefix="pkg/")
+
+        specials = ["pkg/char", "pkg/nested/block", "pkg/nested/fifo", "pkg/socket"]
+        self.assertEqual(manifest["files"], expected_files)
+        self.assertEqual(manifest.get("symlinks_or_specials"), specials)
+        # Matching special entries and file-set exceptions never make them acceptable.
+        report = ac.align_report(manifest, manifest, extra_a_ok=specials, extra_b_ok=specials)
+        self.assertFalse(report["aligned"])
+        self.assertEqual(report["problems"], [
+            f"{side}: symlink or special file refused: {path}"
+            for side in ("a", "b") for path in specials
+        ])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes are unavailable")
+    def test_real_fifo_is_reported_without_opening(self):
+        a = self.root / "a"
+        make_tree(a, {"keep.txt": "same"})
+        clean = ac.build_manifest(a, prefix="pkg")
+        fifo = a / "pipe"
+        os.mkfifo(fifo)
+        original_open = Path.open
+
+        def regular_open(path, *args, **kwargs):
+            self.assertNotEqual(path, fifo, "opening a FIFO could block the manifest")
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", autospec=True, side_effect=regular_open):
+            manifest = ac.build_manifest(a, prefix="pkg")
+        self.assertEqual(manifest["files"], clean["files"])
+        self.assertEqual(manifest.get("symlinks_or_specials"), ["pkg/pipe"])
+        report = ac.align_report(manifest, clean, extra_a_ok=["pkg/pipe"])
+        self.assertFalse(report["aligned"])
+        self.assertEqual(report["problems"], ["a: symlink or special file refused: pkg/pipe"])
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "Unix sockets are unavailable")
+    def test_real_unix_socket_is_reported_without_opening(self):
+        a = self.root / "a"
+        make_tree(a, {"keep.txt": "same"})
+        clean = ac.build_manifest(a)
+        socket_path = a / "sock"
+        try:
+            endpoint = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(endpoint.close)
+            endpoint.bind(str(socket_path))
+        except PermissionError as exc:
+            self.skipTest(f"Unix socket creation is denied: {exc}")
+        except OSError as exc:
+            if exc.errno in (errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT, errno.ENOTSUP):
+                self.skipTest(f"Unix sockets are unsupported: {exc}")
+            raise
+        original_open = Path.open
+
+        def regular_open(path, *args, **kwargs):
+            self.assertNotEqual(path, socket_path, "socket entries must never be opened")
+            return original_open(path, *args, **kwargs)
+
+        with endpoint, mock.patch.object(Path, "open", autospec=True, side_effect=regular_open):
+            manifest = ac.build_manifest(a)
+        self.assertEqual(manifest["files"], clean["files"])
+        self.assertEqual(manifest.get("symlinks_or_specials"), ["sock"])
+        report = ac.align_report(manifest, clean)
+        self.assertFalse(report["aligned"])
+        self.assertEqual(report["problems"], ["a: symlink or special file refused: sock"])
 
     def test_align_clean_and_prefix_join(self):
         a, b = self.root / "a", self.root / "b"
@@ -169,6 +266,40 @@ class CliTests(unittest.TestCase):
         bad = self.root / "bad.md"
         bad.write_text("# no front matter\n", encoding="utf-8")
         self.assertEqual(ac.main(["lint-card", str(bad)]), 1)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes are unavailable")
+    def test_cli_fifo_manifest_refuses_alignment_even_when_excused(self):
+        a = self.root / "a"
+        make_tree(a, {"keep.txt": "same"})
+        fifo = a / "pipe"
+        os.mkfifo(fifo)
+        manifest_path = self.root / "manifest.json"
+        report_path = self.root / "report.json"
+        original_open = Path.open
+
+        def regular_open(path, *args, **kwargs):
+            self.assertNotEqual(path, fifo, "opening a FIFO could block the CLI")
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", autospec=True, side_effect=regular_open):
+            self.assertEqual(ac.main([
+                "manifest", str(a), "--prefix", "pkg/", "--out", str(manifest_path),
+            ]), 0)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("symlinks_or_specials"), ["pkg/pipe"])
+        with mock.patch("sys.stderr"):
+            rc = ac.main([
+                "align", str(manifest_path), str(manifest_path),
+                "--extra-a-ok", "pkg/pipe", "--extra-b-ok", "pkg/pipe",
+                "--out", str(report_path),
+            ])
+        self.assertEqual(rc, 1)
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        self.assertFalse(report["aligned"])
+        self.assertEqual(report["problems"], [
+            "a: symlink or special file refused: pkg/pipe",
+            "b: symlink or special file refused: pkg/pipe",
+        ])
 
 
 if __name__ == "__main__":
