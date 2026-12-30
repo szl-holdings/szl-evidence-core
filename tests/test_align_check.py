@@ -69,19 +69,22 @@ class ManifestTests(unittest.TestCase):
         for path in special_modes:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
-        original_stat, original_open = Path.stat, Path.open
+        original_stat, original_open = os.stat, Path.open
 
         def special_stat(path, *args, **kwargs):
             result = original_stat(path, *args, **kwargs)
-            if path in special_modes:
-                return os.stat_result((special_modes[path] | 0o600, *result[1:]))
+            # os.stat accepts file descriptors as well as string/path-like paths.
+            mode = None if isinstance(path, int) else special_modes.get(Path(os.fsdecode(path)))
+            if mode is not None:
+                return os.stat_result((mode | 0o600, *result[1:]))
             return result
 
         def regular_open(path, *args, **kwargs):
             self.assertNotIn(path, special_modes, "special entries must never be opened")
             return original_open(path, *args, **kwargs)
 
-        with mock.patch.object(Path, "stat", autospec=True, side_effect=special_stat), \
+        # Python 3.14 routes is_file/is_dir through os.path rather than Path.stat.
+        with mock.patch("os.stat", side_effect=special_stat), \
                 mock.patch.object(Path, "open", autospec=True, side_effect=regular_open):
             self.assertTrue(all(path.exists() for path in special_modes))
             manifest = ac.build_manifest(a, prefix="pkg/")
