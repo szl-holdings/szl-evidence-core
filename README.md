@@ -76,6 +76,13 @@ szl-evidence-core provides integrity primitives for SZL receipts. It uses the st
 - Merkle proof checks do not prove the identity or truthfulness of a party supplying a valid root.
 - Compatibility checks compare fetched source, not an immutable historical consumer revision.
 
+## Separate integration fixture
+
+[Adapter claim binding](integrations/adapter_claim/README.md) exercises
+offline model signing on ephemeral fixtures. It lives outside the Python
+package and uses an isolated environment. The core wheel and its dependency
+contract are unchanged.
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
