@@ -1,1 +1,5 @@
 model-signing==1.1.1
+# model-signing 1.1.1 imports both during package initialization.
+# Recent sigstore releases no longer install them transitively.
+certifi==2026.11.20
+pyOpenSSL==26.5.1
